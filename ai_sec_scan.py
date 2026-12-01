@@ -2137,6 +2137,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                 elif line.startswith("+++ b/"):
                     current_file = line[6:].strip()
                 elif line.startswith("+") and not line.startswith("+++"):
+                    if current_file and (root_path / current_file).resolve() in TOOL_OWN_FILES:
+                        continue
                     content = line[1:]
                     low = content.lower()
                     if any(w in low for w in ("example", "changeme", "your_", "dummy", "mock", "fake", "sample")):
