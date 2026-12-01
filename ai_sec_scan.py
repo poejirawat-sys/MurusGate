@@ -42,6 +42,7 @@ SKIP_FILES = {
     "dashboard_server.py",
     "guardrails.py",
     "aisec_selftest_release.py",
+    "aisec_selftest_sniper.py",
     "last_report.json",
     "report.json",
     "pip_output.json",
@@ -54,7 +55,12 @@ NON_SUPPRESSIBLE_RULES = {"ast-obfuscated-exec", "ast-env-exfiltration", "js-obf
 VALID_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 GENERATED_REPORT_FILES = {"last_report.json", "report.json", "pip_output.json", "scan_history.json"}
 _TOOL_DIR = Path(sys.executable).parent.resolve() if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
-TOOL_OWN_FILES = {(_TOOL_DIR / n).resolve() for n in SKIP_FILES}
+_TOOL_DIRS = [_TOOL_DIR]
+if getattr(sys, "frozen", False) and _TOOL_DIR.name.lower() == "dist":
+    _parent = _TOOL_DIR.parent.resolve()
+    if (_parent / "ai_sec_scan.py").is_file() and (_parent / "guardrails.py").is_file():
+        _TOOL_DIRS.append(_parent)
+TOOL_OWN_FILES = {(d / n).resolve() for d in _TOOL_DIRS for n in SKIP_FILES}
 
 SECRET_EXTS = (
     ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".dart", ".plist",
