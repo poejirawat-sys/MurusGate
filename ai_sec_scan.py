@@ -667,7 +667,7 @@ NPM_DOWNLOADER_RE = re.compile(
 NPM_INLINE_EXEC_RE = re.compile(r"(?i)\b(?:bash|sh)\s+-c\b|\bnode\s+-e\b|\bpython3?\s+-c\b|\bnc\s+-[a-z]*e\b")
 NPM_INLINE_DANGER_RE = re.compile(r"(?i)https?://|base64|atob\(|eval\(|child_process|\bexec\(|\|\s*(?:ba)?sh\b|/dev/tcp/")
 
-# v15.4.0 30-Year Classic & 2026 AI/Supply-Chain Sniper Regexes
+# Classic Web/Crypto & AI/Supply-Chain Sniper Regexes
 TARFILE_UNSAFE_EXTRACT_RE = re.compile(r"\.extractall\s*\((?![^)]*\b(?:filter|members)\s*=)")
 YAML_UNSAFE_TAG_RE = re.compile(r"(?:!ruby/(?:object|regexp|marshal|struct|sym|hash)|!!python/(?:object|name|module)|!!js/function|!<tag:yaml\.org,2002:python/)")
 RUBY_UNSAFE_YAML_RE = re.compile(r"\b(?:YAML|Psych)\.load\s*\(")
@@ -733,7 +733,7 @@ AI_INSTRUCTION_FILENAMES = {"agents.md", "agents.override.md", "claude.md", "cla
 SKILL_BINARY_DIRS = {".claude", ".cursor", ".codex", ".gemini", ".windsurf", "skills", "plugins", "agent_skills", "mcp"}
 BUILD_OUTPUT_DIRS = {"dist", "build", "obj", "release", "debug", "target", "out"}
 
-# v15.5.0 Expanded Multi-Language & Cloud-Native Sniper Regexes
+# Expanded Multi-Language & Cloud-Native Sniper Regexes
 PHP_UNSAFE_UNSERIALIZE_RE = re.compile(r"""(?i)\bunserialize\s*\((?![^)]*['"]?allowed_classes['"]?\s*=>\s*(?:false|\[\s*\]))""")
 PHP_DYNAMIC_INCLUDE_RE = re.compile(r"\b(?:include|require)(?:_once)?\s*\(?[^;\n]{0,300}\$_(?:GET|POST|REQUEST|COOKIE)\b")
 GO_TLS_SKIP_VERIFY_RE = re.compile(r"\bInsecureSkipVerify\s*[:=]\s*true\b")
@@ -1011,7 +1011,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             owner, fname = _get_call_name(node.func)
             lineno = getattr(node, "lineno", 1)
 
-            # v15.6.0 AST Zip Slip: tarfile.extractall without safe filter='data'
+            # AST Zip Slip: tarfile.extractall without safe filter='data'
             if fname == "extractall" and owner is not None and "tarfile" in text:
                 kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
                 has_safe_filter = (
@@ -1036,7 +1036,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, lineno,
                     )
 
-            # v15.6.0 AST SSTI: render_template_string / Template with dynamic expression
+            # AST SSTI: render_template_string / Template with dynamic expression
             if (fname == "render_template_string" or (fname == "Template" and (owner == "jinja2" or "jinja2" in text))) and node.args:
                 arg0 = node.args[0]
                 if not isinstance(arg0, ast.Constant) and isinstance(arg0, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript, ast.Name)):
@@ -1732,9 +1732,9 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.4.0-1: Zip Slip (handled via AST in scan_python_ast)
+        # Zip Slip (handled via AST in scan_python_ast)
 
-        # v15.4.0-2: Unsafe YAML custom object tags (!ruby/regexp, !!python/object, !!js/function) & Ruby YAML.load
+        # Unsafe YAML custom object tags (!ruby/regexp, !!python/object, !!js/function) & Ruby YAML.load
         if ext in (".yml", ".yaml"):
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -1766,7 +1766,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.4.0-3: Cross-language unsafe binary deserialization (Elixir/Erlang, C#, Java)
+        # Cross-language unsafe binary deserialization (Elixir/Erlang, C#, Java)
         if ext in (".ex", ".exs", ".erl"):
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -1814,7 +1814,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                             lines, i,
                         )
 
-        # v15.4.0-4: Docker socket mount (/var/run/docker.sock) & exposed admin/DB ports in compose
+        # Docker socket mount (/var/run/docker.sock) & exposed admin/DB ports in compose
         is_compose_file = (
             low_name.startswith(("docker-compose", "compose")) and ext in (".yml", ".yaml")
         )
@@ -1850,7 +1850,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.4.0-5: GitHub Actions pull_request_target combined with write permissions or PR head checkout
+        # GitHub Actions pull_request_target combined with write permissions or PR head checkout
         if is_gha_workflow:
             non_comment_text = "\n".join(l for l in lines if not l.strip().startswith("#"))
             if re.search(r"\bpull_request_target\b", non_comment_text):
@@ -1865,7 +1865,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, pr_line,
                     )
 
-        # v15.4.0-6: Poisoned AI Agent Instruction Files
+        # Poisoned AI Agent Instruction Files
         rel_low = rel_norm.lower()
         is_ai_instr = (
             low_name in AI_INSTRUCTION_FILENAMES
@@ -1918,7 +1918,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.5.0-1: PHP Unsafe unserialize & Dynamic include/require (LFI/RFI)
+        # PHP Unsafe unserialize & Dynamic include/require (LFI/RFI)
         if ext == ".php":
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -1945,7 +1945,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.5.0-2: Go TLS InsecureSkipVerify & SQL Injection
+        # Go TLS InsecureSkipVerify & SQL Injection
         if ext == ".go":
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -1972,7 +1972,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.5.0-3: Next.js / Vite client-exposed secret env vars (NEXT_PUBLIC_* / VITE_* secret)
+        # Next.js / Vite client-exposed secret env vars (NEXT_PUBLIC_* / VITE_* secret)
         if ext in JS_TS_EXTS or low_name in (".env.example", ".env.sample", ".env.template"):
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -1991,7 +1991,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
 
-        # v15.5.0-4: Kubernetes ClusterRoleBinding cluster-admin (per-doc scoped) & hostPID/hostIPC
+        # Kubernetes ClusterRoleBinding cluster-admin (per-doc scoped) & hostPID/hostIPC
         if ext in (".yml", ".yaml") and "apiVersion:" in text and "kind:" in text:
             for doc_chunk in re.split(r"(?m)^---\s*$", text):
                 if ("ClusterRoleBinding" in doc_chunk or "RoleBinding" in doc_chunk) and "cluster-admin" in doc_chunk:
@@ -2022,7 +2022,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                             lines, i,
                         )
 
-        # v15.5.0-5: Terraform Security Group exposing SSH/RDP/DB ports to 0.0.0.0/0 (v4 & v5)
+        # Terraform Security Group exposing SSH/RDP/DB ports to 0.0.0.0/0 (v4 & v5)
         if ext == ".tf" and ("aws_security_group" in text or "aws_vpc_security_group_ingress_rule" in text) and ("0.0.0.0/0" in text or "::/0" in text):
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
@@ -2205,7 +2205,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     fp_scan = Path(dirpath) / fn
                     if _is_safe_regular_file(fp_scan, root_path):
                         scan_file(fp_scan)
-            # v15.4.0-7: TrojanPony / AI Skill DLL Side-Loading check (.exe + libcurl.dll/gup.xml or .exe+.dll in skill/plugin dirs)
+            # TrojanPony / AI Skill DLL Side-Loading check (.exe + libcurl.dll/gup.xml or .exe+.dll in skill/plugin dirs)
             try:
                 rel_dir_parts = {part.lower() for part in Path(dirpath).relative_to(root_path).parts}
             except ValueError:
