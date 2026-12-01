@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sys
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+
+if getattr(sys, "frozen", False):
+    RESOURCE_DIR = Path(sys._MEIPASS).resolve()
+    BASE = Path(sys.executable).parent.resolve()
+else:
+    RESOURCE_DIR = Path(__file__).parent.resolve()
+    BASE = RESOURCE_DIR
+
+if str(RESOURCE_DIR) not in sys.path:
+    sys.path.insert(0, str(RESOURCE_DIR))
+
+import ai_sec_scan
+import guardrails
+
+if "site-packages" in str(RESOURCE_DIR):
+    BASE = Path(os.environ.get("AISEC_HOME", Path.home() / ".murusgate"))
+    BASE.mkdir(parents=True, exist_ok=True)
+
+
+def _find_html() -> Path:
+    for c in (RESOURCE_DIR / "dashboard.html", Path(sys.prefix) / "share" / "murusgate" / "dashboard.html"):
+        if c.exists():
+            return c
+    return RESOURCE_DIR / "dashboard.html"
+
+
+HTML_FILE = _find_html()
+REPORT_FILE = BASE / "last_report.json"
+PROJECTS_FILE = BASE / "projects.json"
+TELEGRAM_CFG_FILE = BASE / ".telegram_config.json"
+HISTORY_FILE = BASE / "scan_history.json"
+QUARANTINE_DIR = BASE / ".quarantine"
+QUARANTINE_MANIFEST = QUARANTINE_DIR / "manifest.json"
+
+PROTECTED_FILENAMES = {
+    "dashboard_server.py",
+    "ai_sec_scan.py",
+    "guardrails.py",
+    "dashboard.html",
+    "daily_scan.py",
+    "projects.json",
+    "scan_history.json",
+    "requirements.txt",
+    "custom_rules.json",
+    "last_report.json",
+    "manifest.json",
+    ".env",
+    ".gitignore",
+    ".aisecignore",
+    ".aisecurityignore",
+}
+
+NON_QUARANTINE_RULE_PREFIXES = (
+    "scan-error",
+    "npm-vuln-",
+    "pip-vuln-",
+    "pub-vuln-",
+    "pip-unpinned",
+    "env-",
+    "git-history-secret",
+    "project-path-missing",
+    "dependency-scan-skipped",
+    "suppressed-findings",
+)
+
+HOST = "127.0.0.1"
+PORT = 8765
+API_TOKEN = secrets.token_urlsafe(32)
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
+
+
+class ScanBusy(Exception):
+    pass
+
+
+scan_lock = threading.Lock()
+projects_lock = threading.Lock()
+quarantine_lock = threading.Lock()
+history_lock = threading.Lock()
+
+latest_scan_result = {
+    "project": {"name": f"{BASE.name} (Main Project)", "path": str(BASE), "index": 0},
+    "findings": [],
+    "guardrails": {},
+    "timestamp": None,
+}
+
+
+def _load_env_vars():
+    env_path = BASE / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def _calc_score(findings: list[dict]) -> int:
+    sev_weight = {"CRITICAL": 20, "HIGH": 10, "MEDIUM": 2, "INFO": 0}
+    rule_cap = {"CRITICAL": 60, "HIGH": 30, "MEDIUM": 16, "INFO": 0}
+    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
+    by_rule = {}
+    for f in findings:
+        rule = str(f.get("rule", "unknown"))
+        sev = f.get("severity", "MEDIUM")
+        if sev not in sev_weight:
+            sev = "MEDIUM"
+        if rule not in by_rule:
+            by_rule[rule] = {"sev": sev, "pts": 0}
+        by_rule[rule]["pts"] += sev_weight[sev]
+        if sev_order[sev] < sev_order[by_rule[rule]["sev"]]:
+            by_rule[rule]["sev"] = sev
+    deduction = sum(min(v["pts"], rule_cap[v["sev"]]) for v in by_rule.values())
+    return max(0, min(100, 100 - deduction))
+
+
+def _read_json_file(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            shutil.copy2(path, backup)
+        except Exception:
+            pass
+        print(f"[warn] Could not read {path.name}; backed up to {backup.name}")
+        return default
+
+
+def _write_json_atomic(path: Path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_history():
+    with history_lock:
+        data = _read_json_file(HISTORY_FILE, [])
+        return data if isinstance(data, list) else []
+
+
+def append_history(proj: dict, findings: list[dict], timestamp: str):
+    crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
+    high = sum(1 for f in findings if f.get("severity") == "HIGH")
+    med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
+    entry = {
+        "timestamp": timestamp,
+        "project_name": proj.get("name", "Project"),
+        "project_path": proj.get("path", "."),
+        "score": _calc_score(findings),
+        "total": len(findings),
+        "critical": crit,
+        "high": high,
+        "medium": med,
+    }
+    with history_lock:
+        hist = _read_json_file(HISTORY_FILE, [])
+        if not isinstance(hist, list):
+            hist = []
+        hist.append(entry)
+        hist = hist[-50:]
+        _write_json_atomic(HISTORY_FILE, hist)
+        return hist
+
+
+def load_projects():
+    default = [{"name": f"{BASE.name} (Main Project)", "path": "."}]
+    with projects_lock:
+        if not PROJECTS_FILE.exists():
+            _write_json_atomic(PROJECTS_FILE, default)
+            return default
+        data = _read_json_file(PROJECTS_FILE, default)
+        if isinstance(data, list) and len(data) > 0:
+            valid = [
+                {"name": str(p.get("name", "Unnamed")), "path": str(p.get("path", "."))}
+                for p in data
+                if isinstance(p, dict) and p.get("path")
+            ]
+            return valid or default
+        return default
+
+
+def save_projects(projects):
+    with projects_lock:
+        _write_json_atomic(PROJECTS_FILE, projects)
+
+
+def resolve_project(project_index=0):
+    projects = load_projects()
+    try:
+        idx = int(project_index)
+    except (TypeError, ValueError):
+        idx = 0
+    if idx < 0 or idx >= len(projects):
+        idx = 0
+    proj = projects[idx]
+    raw_path = Path(proj["path"])
+    target_path = (BASE / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+    return idx, {"name": proj["name"], "path": str(target_path), "raw_path": proj["path"], "index": idx}
+
+
+def _load_quarantine_manifest():
+    QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    data = _read_json_file(QUARANTINE_MANIFEST, [])
+    return data if isinstance(data, list) else []
+
+
+def _save_quarantine_manifest(items):
+    QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(QUARANTINE_MANIFEST, items)
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def quarantine_file(location: str, rule: str, severity: str, project_index=0):
+    with quarantine_lock:
+        _, proj = resolve_project(project_index)
+
+        if str(rule or "").startswith(NON_QUARANTINE_RULE_PREFIXES):
+            raise ValueError("This finding type should not be quarantined; follow the remediation guidance instead.")
+        latest = latest_scan_result
+        if latest.get("project", {}).get("path") != proj["path"]:
+            raise ValueError("Latest scan belongs to a different project; please re-scan before quarantining.")
+        if not any(f.get("location") == location and f.get("rule") == rule for f in latest.get("findings", [])):
+            raise ValueError("Finding not present in latest scan results; please re-scan.")
+
+        proj_root = Path(proj["path"]).resolve()
+
+        loc_clean = str(location or "").strip()
+        if ":" in loc_clean:
+            head, tail = loc_clean.rsplit(":", 1)
+            if tail.isdigit():
+                loc_clean = head
+
+        if not loc_clean:
+            raise ValueError("No target file path specified for quarantine.")
+
+        raw_p = Path(loc_clean)
+        target = (proj_root / raw_p).resolve() if not raw_p.is_absolute() else raw_p.resolve()
+
+        if not _is_within(target, proj_root):
+            raise ValueError("Quarantine denied: target path is outside the project directory.")
+
+        if _is_within(target, QUARANTINE_DIR):
+            raise ValueError("Cannot quarantine files already inside .quarantine.")
+
+        if target.name in PROTECTED_FILENAMES:
+            raise ValueError(f"Quarantine denied for protected system file: {target.name}")
+
+        if not target.exists() or not target.is_file():
+            raise ValueError(f"File not found: {target}")
+
+        QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+        qid = f"q_{int(time.time())}_{secrets.token_hex(4)}"
+        locked_name = f"{qid}.locked"
+        locked_path = QUARANTINE_DIR / locked_name
+        file_hash = _sha256_file(target)
+
+        shutil.move(str(target), str(locked_path))
+
+        entry = {
+            "id": qid,
+            "original_path": str(target),
+            "file_name": target.name,
+            "project_name": proj["name"],
+            "quarantined_file": locked_name,
+            "sha256": file_hash,
+            "rule": str(rule or "manual"),
+            "severity": str(severity or "HIGH"),
+            "quarantined_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        items = _load_quarantine_manifest()
+        items.insert(0, entry)
+        _save_quarantine_manifest(items)
+        return entry, items
+
+
+def restore_quarantined_file(qid: str):
+    with quarantine_lock:
+        items = _load_quarantine_manifest()
+        idx = next((i for i, x in enumerate(items) if x.get("id") == qid), -1)
+        if idx < 0:
+            raise ValueError("Quarantine entry not found.")
+        entry = items[idx]
+        qname = str(entry.get("quarantined_file", ""))
+        if not re.match(r"^q_\d+_[0-9a-f]{8}\.locked$", qname):
+            raise ValueError("Invalid quarantine filename format.")
+        locked_path = (QUARANTINE_DIR / qname).resolve()
+        if not locked_path.is_relative_to(QUARANTINE_DIR.resolve()) or not locked_path.is_file():
+            raise ValueError("Quarantined file invalid or missing in .quarantine folder.")
+        orig_path = Path(entry["original_path"]).resolve()
+        if orig_path.name in PROTECTED_FILENAMES:
+            raise ValueError("Refused to restore over protected filename.")
+        expected_sha = str(entry.get("sha256", "")).strip().lower()
+        if expected_sha and len(expected_sha) == 64:
+            actual_sha = hashlib.sha256(locked_path.read_bytes()).hexdigest().lower()
+            if actual_sha != expected_sha:
+                raise ValueError("Quarantined file SHA-256 integrity mismatch.")
+        if orig_path.exists():
+            raise ValueError(f"A file already exists at the restore destination: {orig_path}")
+        orig_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(locked_path), str(orig_path))
+        items.pop(idx)
+        _save_quarantine_manifest(items)
+        return entry, items
+
+
+def delete_quarantined_file(qid: str):
+    with quarantine_lock:
+        items = _load_quarantine_manifest()
+        idx = next((i for i, x in enumerate(items) if x.get("id") == qid), -1)
+        if idx < 0:
+            raise ValueError("Quarantine entry not found.")
+        entry = items[idx]
+        qname = str(entry.get("quarantined_file", ""))
+        if not re.match(r"^q_\d+_[0-9a-f]{8}\.locked$", qname):
+            raise ValueError("Invalid quarantine filename format.")
+        locked_path = (QUARANTINE_DIR / qname).resolve()
+        if not locked_path.is_relative_to(QUARANTINE_DIR.resolve()):
+            raise ValueError("Invalid quarantine entry path.")
+        if locked_path.is_file():
+            locked_path.unlink()
+        items.pop(idx)
+        _save_quarantine_manifest(items)
+        return entry, items
+
+
+def _get_telegram_creds() -> tuple[str, str]:
+    """Read Telegram bot credentials from .env first, falling back to local gitignored .telegram_config.json."""
+    tok = os.getenv("TELEGRAM_TOKEN", "").strip()
+    cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if (not tok or not cid) and TELEGRAM_CFG_FILE.exists():
+        cfg = _read_json_file(TELEGRAM_CFG_FILE, {})
+        if isinstance(cfg, dict):
+            tok = tok or str(cfg.get("token", "")).strip()
+            cid = cid or str(cfg.get("chat_id", "")).strip()
+    return tok, cid
+
+
+def send_telegram_summary(scan_data: dict):
+    _load_env_vars()
+    token, chat_id = _get_telegram_creds()
+    if not token or not chat_id:
+        raise ValueError("TELEGRAM_TOKEN / TELEGRAM_CHAT_ID not configured in .env.")
+
+    proj = scan_data.get("project", {})
+    findings = scan_data.get("findings", [])
+    crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
+    high = sum(1 for f in findings if f.get("severity") == "HIGH")
+    med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
+    score = _calc_score(findings)
+
+    status_icon = "✅" if crit == 0 and high == 0 else ("🚨" if crit > 0 else "⚠️")
+    lines = [
+        f"{status_icon} MurusGate Report",
+        f"Project: {proj.get('name', 'Project')}",
+        f"Security Score: {score}%",
+        f"Findings: {len(findings)} (CRITICAL={crit}, HIGH={high}, MEDIUM={med})",
+        f"Timestamp: {scan_data.get('timestamp', '-')}",
+    ]
+    for item in findings[:5]:
+        lines.append(f"• [{item.get('severity')}] {item.get('rule')} @ {item.get('location')}")
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": "\n".join(lines)}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not body.get("ok"):
+            raise ValueError("Telegram API returned an error.")
+    return True
+
+
+def run_full_scan(project_index=0):
+    global latest_scan_result
+    if not scan_lock.acquire(blocking=False):
+        raise ScanBusy("A scan is already in progress; please wait.")
+    try:
+        idx, proj = resolve_project(project_index)
+        target_dir = Path(proj["path"])
+        print(f"[scan] starting on '{proj['name']}' ({target_dir})...")
+
+        if target_dir.exists():
+            try:
+                findings = ai_sec_scan.scan_target(str(target_dir))
+                _write_json_atomic(REPORT_FILE, findings)
+            except Exception as e:
+                print("[scan error]", e)
+                findings = [{
+                    "severity": "HIGH",
+                    "rule": "scan-error",
+                    "location": str(target_dir),
+                    "detail": f"Scan failed: {type(e).__name__}: {e}",
+                    "advice": "Fix the error above and re-run the scan. Results are incomplete.",
+                }]
+        else:
+            findings = [
+                {
+                    "severity": "HIGH",
+                    "rule": "project-path-missing",
+                    "location": str(target_dir),
+                    "detail": f"Project directory not found: {target_dir}",
+                    "advice": "Verify the path in projects.json or remove and re-add the project.",
+                }
+            ]
+
+        try:
+            gr = guardrails.run_self_tests()
+        except Exception as e:
+            print("[guardrails error]", e)
+            gr = {}
+
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        hist = append_history(proj, findings, ts)
+        latest_scan_result = {
+            "project": proj,
+            "findings": findings,
+            "guardrails": gr,
+            "timestamp": ts,
+            "history": hist,
+        }
+        print(f"[scan] done at {ts} ({len(findings)} findings)")
+        return latest_scan_result
+    finally:
+        scan_lock.release()
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def _host_ok(self) -> bool:
+        port = self.server.server_address[1]
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        return self.headers.get("Host", "") in allowed
+
+    def _api_ok(self, is_post: bool) -> bool:
+        if not self._host_ok():
+            return False
+        port = self.server.server_address[1]
+        origin = self.headers.get("Origin")
+        if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            return False
+        if not secrets.compare_digest(self.headers.get("X-AISec-Token", ""), API_TOKEN):
+            return False
+        if is_post:
+            ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return False
+        return True
+
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._send_security_headers()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            return {}
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        p = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if p.startswith("/api/") and not self._api_ok(is_post=False):
+            return self._json({"error": "forbidden"}, status=403)
+        if p == "/" and not self._host_ok():
+            return self._json({"error": "forbidden"}, status=403)
+
+        if p == "/api/projects":
+            return self._json({"projects": load_projects(), "active": latest_scan_result.get("project", {})})
+
+        if p == "/api/report":
+            latest = latest_scan_result
+            if not latest.get("timestamp"):
+                return self._json({"error": "Run a scan first, then download the report."}, status=409)
+            proj_path = latest.get("project", {}).get("path", str(BASE))
+            doc = ai_sec_scan.generate_remediation_report_html(latest.get("findings", []), proj_path)
+            body = doc.encode("utf-8")
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(proj_path).name).strip("-") or "project"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="ai-security-report-{safe_name}.html"')
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/logo.png":
+            if not self._host_ok():
+                return self._json({"error": "forbidden"}, status=403)
+            logo_candidates = [
+                Path(getattr(sys, "_MEIPASS", BASE)) / "docs" / "logo.png",
+                BASE / "docs" / "logo.png",
+            ]
+            logo_file = next((c for c in logo_candidates if c.exists()), None)
+            if not logo_file:
+                self.send_error(404, "logo.png not found")
+                return
+            body = logo_file.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/promptpay-qr.jpg":
+            if not self._host_ok():
+                return self._json({"error": "forbidden"}, status=403)
+            qr_candidates = [
+                Path(getattr(sys, "_MEIPASS", BASE)) / "docs" / "promptpay-qr.jpg",
+                BASE / "docs" / "promptpay-qr.jpg",
+            ]
+            qr_file = next((c for c in qr_candidates if c.exists()), None)
+            if not qr_file:
+                self.send_error(404, "promptpay-qr.jpg not found")
+                return
+            body = qr_file.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/api/telegram/status":
+            tok, cid = _get_telegram_creds()
+            return self._json({"configured": bool(tok and cid)})
+
+        if p == "/favicon.ico":
+            if not self._host_ok():
+                return self._json({"error": "forbidden"}, status=403)
+            ico_candidates = [
+                Path(getattr(sys, "_MEIPASS", BASE)) / "app_icon.ico",
+                BASE / "app_icon.ico",
+            ]
+            ico_file = next((c for c in ico_candidates if c.exists()), None)
+            if not ico_file:
+                self.send_error(404, "favicon.ico not found")
+                return
+            body = ico_file.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/x-icon")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if p == "/api/quarantine":
+            with quarantine_lock:
+                return self._json({"items": _load_quarantine_manifest()})
+
+        if p == "/api/history":
+            return self._json({"history": load_history()})
+
+        if p == "/api/scan":
+            proj_idx = qs.get("project", ["0"])[0]
+            try:
+                return self._json(run_full_scan(proj_idx))
+            except ScanBusy as e:
+                return self._json({"error": str(e)}, status=409)
+
+        if p == "/api/status":
+            return self._json(latest_scan_result)
+
+        if p == "/":
+            if not HTML_FILE.exists():
+                self.send_error(404, "dashboard.html not found")
+                return
+            body = HTML_FILE.read_bytes().replace(
+                b"</head>",
+                f'<meta name="aisec-token" content="{API_TOKEN}">\n</head>'.encode("utf-8"),
+                1,
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_error(404, "Not Found")
+
+    def do_POST(self):
+        if not self._api_ok(is_post=True):
+            return self._json({"error": "forbidden"}, status=403)
+
+        p = urlparse(self.path).path
+
+        if p == "/api/scan":
+            data = self._read_json_body()
+            try:
+                return self._json(run_full_scan(data.get("project", 0)))
+            except ScanBusy as e:
+                return self._json({"error": str(e)}, status=409)
+
+        if p == "/api/guardrails/test":
+            try:
+                data = self._read_json_body()
+                mode = str(data.get("mode", "input"))
+                text = str(data.get("text", ""))
+                if mode == "output":
+                    ok, result = guardrails.check_output(text)
+                else:
+                    ok, result = guardrails.check_input(text)
+                return self._json({"ok": ok, "mode": mode, "result": result})
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/shutdown":
+            self._json({"ok": True, "message": "Server shutting down"})
+            threading.Timer(0.3, self.server.shutdown).start()
+            return
+
+        if p == "/api/telegram/config":
+            body = self._read_json_body()
+            tok = str(body.get("token", "")).strip()
+            cid = str(body.get("chat_id", "")).strip()
+            if not tok or not cid:
+                return self._json({"error": "Please enter both Bot Token and Chat ID."}, status=400)
+            _write_json_atomic(TELEGRAM_CFG_FILE, {"token": tok, "chat_id": cid})
+            return self._json({"ok": True, "configured": True})
+
+        if p == "/api/notify/telegram":
+            try:
+                send_telegram_summary(latest_scan_result)
+                return self._json({"ok": True})
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/projects":
+            try:
+                data = self._read_json_body()
+                name = str(data.get("name", "")).strip()
+                path_str = str(data.get("path", "")).strip().strip('"').strip("'")
+                if not name or not path_str:
+                    return self._json({"error": "Please provide both project name and directory path."}, status=400)
+                raw_path = Path(path_str)
+                resolved = (BASE / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+                if not resolved.exists() or not resolved.is_dir():
+                    return self._json({"error": f"Directory not found: {resolved}"}, status=400)
+                if resolved.parent == resolved or resolved == Path.home().resolve():
+                    return self._json(
+                        {"error": "Scanning an entire drive or user home directory is not allowed; select a specific project folder."},
+                        status=400,
+                    )
+                projects = load_projects()
+                projects.append({"name": name, "path": str(resolved)})
+                save_projects(projects)
+                return self._json({"projects": projects, "added_index": len(projects) - 1}, status=201)
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/projects/remove":
+            try:
+                data = self._read_json_body()
+                idx = int(data.get("index", -1))
+                projects = load_projects()
+                if idx <= 0 or idx >= len(projects):
+                    return self._json({"error": "Cannot remove the main project or an invalid index."}, status=400)
+                projects.pop(idx)
+                save_projects(projects)
+                return self._json({"projects": projects})
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/quarantine":
+            try:
+                data = self._read_json_body()
+                entry, items = quarantine_file(
+                    location=data.get("location", ""),
+                    rule=data.get("rule", ""),
+                    severity=data.get("severity", "HIGH"),
+                    project_index=data.get("project_index", 0),
+                )
+                return self._json({"entry": entry, "items": items}, status=201)
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/quarantine/restore":
+            try:
+                data = self._read_json_body()
+                entry, items = restore_quarantined_file(str(data.get("id", "")))
+                return self._json({"restored": entry, "items": items})
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        if p == "/api/quarantine/delete":
+            try:
+                data = self._read_json_body()
+                entry, items = delete_quarantined_file(str(data.get("id", "")))
+                return self._json({"deleted": entry, "items": items})
+            except Exception as e:
+                return self._json({"error": str(e)}, status=400)
+
+        self.send_error(404, "Not Found")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def main():
+    no_browser = "--no-browser" in sys.argv
+    url = f"http://127.0.0.1:{PORT}/"
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    except OSError:
+        if not no_browser:
+            webbrowser.open(url)
+        sys.exit(0)
+
+    try:
+        latest_scan_result["guardrails"] = guardrails.run_self_tests()
+    except Exception:
+        pass
+    if not no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    print("=" * 56)
+    print("  MurusGate v1.0.0 — Pre-Launch Security Gate")
+    print(f"  URL:        {url}")
+    print(f"  Workspace:  {BASE}")
+    print(f"  Quarantine: {QUARANTINE_DIR}")
+    print("=" * 56)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[server] stopped")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

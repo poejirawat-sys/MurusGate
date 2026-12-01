@@ -1,0 +1,72 @@
+name: 'MurusGate Security Gate'
+description: 'Local-first, zero-dependency, read-only pre-launch security gate with 87 Zero-FP Sniper rules & SARIF 2.1.0.'
+author: 'MurusGate'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  target:
+    description: 'Project folder to scan (relative to repository root)'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Severity threshold to fail CI (CRITICAL, HIGH, MEDIUM, LOW, or NONE)'
+    required: false
+    default: 'HIGH'
+  report-path:
+    description: 'Output path for the Read-Only HTML Remediation Report'
+    required: false
+    default: 'murusgate-report.html'
+  sarif-path:
+    description: 'Optional output path for SARIF 2.1.0 report (for GitHub Code Scanning)'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Run MurusGate Sniper Scan
+      shell: bash
+      env:
+        AISEC_TARGET: ${{ inputs.target }}
+        AISEC_FAIL_ON: ${{ inputs.fail-on }}
+        AISEC_REPORT: ${{ inputs.report-path }}
+        AISEC_SARIF: ${{ inputs.sarif-path }}
+        AISEC_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        PY="$(command -v python3 || command -v python || true)"
+        if [ -z "$PY" ]; then
+          echo "Error: Python 3.10+ interpreter not found." >&2
+          exit 1
+        fi
+        case "$AISEC_TARGET" in
+          -*) echo "Error: target path cannot start with '-'." >&2; exit 2 ;;
+        esac
+        case "$AISEC_FAIL_ON" in
+          NONE|CRITICAL|HIGH|MEDIUM|LOW) ;;
+          *) echo "Error: invalid fail-on value '$AISEC_FAIL_ON'." >&2; exit 2 ;;
+        esac
+        EXTRA_ARGS=()
+        if [ "$AISEC_FAIL_ON" != "NONE" ]; then
+          EXTRA_ARGS+=(--fail-on "$AISEC_FAIL_ON")
+        fi
+        if [ -n "$AISEC_SARIF" ]; then
+          EXTRA_ARGS+=(--sarif "$AISEC_SARIF")
+        fi
+        "$PY" "$AISEC_ACTION_PATH/ai_sec_scan.py" "$AISEC_TARGET" --report "$AISEC_REPORT" "${EXTRA_ARGS[@]}"
+
+    - name: Upload Read-Only Remediation Report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: murusgate-remediation-report
+        path: ${{ inputs.report-path }}
+        if-no-files-found: ignore
+        retention-days: 30

@@ -1,0 +1,25 @@
+.env
+*.pyc
+__pycache__/
+.venv/
+venv/
+.quarantine/
+last_report.json
+pip_output.json
+*.log
+.telegram_config.json
+
+# Build output & local runtime data (never publish)
+dist/
+build/
+scan_history.json
+*.corrupt-*
+*.tmp
+logs/
+test_report.html
+*remediation-report*.html
+AI-Security-Report-*.md
+ai-security-report-*.json
+
+# Internal review notes (Thai) - not part of the public release
+internal/

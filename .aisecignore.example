@@ -1,0 +1,12 @@
+# Example .aisecignore file (copy to .aisecignore in your project root)
+# One entry per line. Supports filenames, glob patterns, rule names, or file:rule.
+# Note: Critical malware & staged .env rules (NON_SUPPRESSIBLE_RULES) cannot be ignored.
+
+# Ignore a specific file or glob pattern
+# tests/mock_fixtures/*.json
+
+# Ignore a specific rule globally
+# firebase-client-key
+
+# Ignore a specific rule in a specific file
+# scripts/dev_helper.py:os-system

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "murusgate"
+version = "1.0.0"
+description = "MurusGate: Local-first, zero-dependency, read-only pre-launch security gate with 87 Zero-FP Sniper rules & AI Guardrails"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["security", "sast", "secret-scanner", "supply-chain", "ai-guardrails", "cloud-security", "devsecops"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.scripts]
+murusgate = "ai_sec_scan:main"
+murusgate-dashboard = "dashboard_server:main"
+ai-sec-scan = "ai_sec_scan:main"
+
+[tool.setuptools]
+py-modules = ["ai_sec_scan", "guardrails", "dashboard_server", "daily_scan"]
+
+[tool.setuptools.data-files]
+"share/murusgate" = ["dashboard.html"]

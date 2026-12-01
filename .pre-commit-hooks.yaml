@@ -1,0 +1,10 @@
+- id: murusgate
+  name: MurusGate (Pre-Commit Security Gate)
+  description: Run local-first, read-only security checks on staged files before commit.
+  entry: ai-sec-scan
+  args: [".", "--staged", "--fail-on", "HIGH"]
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+  require_serial: true

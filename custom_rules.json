@@ -1,0 +1,18 @@
+[
+  {
+    "rule": "org-internal-token",
+    "pattern": "\\bCORP_SECRET_[A-Za-z0-9]{16,}\\b",
+    "severity": "HIGH",
+    "detail": "Internal organization secret token detected",
+    "advice": "Move this token to .env or a Secret Manager and rotate it immediately.",
+    "enabled": false
+  },
+  {
+    "rule": "org-forbidden-endpoint",
+    "pattern": "http://internal-admin\\.corp\\.local",
+    "severity": "MEDIUM",
+    "detail": "Hardcoded unencrypted internal admin endpoint detected",
+    "advice": "Use HTTPS and load internal service URLs from environment configuration.",
+    "enabled": false
+  }
+]
