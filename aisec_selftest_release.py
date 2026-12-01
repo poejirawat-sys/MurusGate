@@ -290,8 +290,13 @@ check("R-H4", "scanning this repo gives 0 CRITICAL and 0 HIGH", _h4)
 
 # ---- H5: packaging ----
 def _h5_version():
-    import tomllib
-    pv = tomllib.loads((HERE / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    pyproject = (HERE / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib  # Python 3.11+
+        pv = tomllib.loads(pyproject)["project"]["version"]
+    except ModuleNotFoundError:  # Python 3.10: stdlib has no TOML parser
+        m = re.search(r'(?ms)^\[project\]\s*$.*?^version\s*=\s*"([^"]+)"', pyproject)
+        pv = m.group(1) if m else None
     sv = getattr(sc, "__version__", None)
     places = {
         "README.md": (HERE / "README.md").read_text(encoding="utf-8"),
