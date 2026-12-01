@@ -12,6 +12,7 @@ pip_output.json
 # Build output & local runtime data (never publish)
 dist/
 build/
+*.spec
 scan_history.json
 *.corrupt-*
 *.tmp

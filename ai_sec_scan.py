@@ -10,13 +10,14 @@ import shutil
 import signal
 import tempfile
 import subprocess
+import stat
 import sys
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 SKIP_DIRS = {
     ".git",
@@ -65,8 +66,12 @@ TOOL_OWN_FILES = {(d / n).resolve() for d in _TOOL_DIRS for n in SKIP_FILES}
 SECRET_EXTS = (
     ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".dart", ".plist",
     ".json", ".yaml", ".yml", ".txt", ".md", ".sh", ".bash", ".bat", ".php", ".rb", ".go",
-    ".rules", ".toml", ".ini", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf", ".ps1", ".ex", ".exs", ".erl", ".java", ".cs", ".mdc",
+    ".rules", ".toml", ".ini", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf", ".ps1", ".ex", ".exs", ".erl", ".java", ".cs", ".mdc", ".pem", ".key",
 )
+SENSITIVE_SCAN_FILENAMES = {
+    "dockerfile", "docker-compose.yml", "docker-compose.yaml", "containerfile",
+    ".cursorrules", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "deploy_key", "credentials",
+}
 JS_TS_EXTS = {".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"}
 CODE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".sh", ".bash", ".bat", ".php", ".rb", ".go", ".ex", ".exs", ".erl", ".java", ".cs"}
 CONFIG_EXTS = {".rules", ".json", ".yaml", ".yml", ".toml", ".ini", ".py", ".js", ".ts", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf"}
@@ -76,9 +81,32 @@ MAX_SIZE = 2 * 1024 * 1024
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+
+def _resolve_exe(name: str) -> str:
+    """Resolve an executable from system PATH without picking up a planted binary in CWD."""
+    path_env = os.environ.get("PATH", "")
+    parts = [d for d in path_env.split(os.pathsep) if d and d.strip() not in (".", "./", ".\\")]
+    clean_path = os.pathsep.join(parts)
+    found = shutil.which(name, path=clean_path)
+    return found or name
+
+
+def _is_safe_regular_file(p: Path, root_path: Path) -> bool:
+    """Reject symlinks, FIFOs/device nodes, and paths escaping root_path."""
+    try:
+        if p.is_symlink():
+            return False
+        st = p.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        return p.resolve().is_relative_to(root_path.resolve())
+    except Exception:
+        return False
+
+
 def _git(args, cwd, timeout, literal=True):
     cmd = [
-        "git",
+        _resolve_exe("git"),
         "-c", "core.fsmonitor=false",
         "-c", "core.quotepath=false",
         "-c", "log.showSignature=false",
@@ -157,6 +185,21 @@ GIT_HIST_SECRET_PATTERNS = [
     ("groq-api-key", re.compile(r"\bgsk_[A-Za-z0-9]{40,}\b")),
     ("discord-bot-token", re.compile(r"\b[MN][A-Za-z0-9]{23,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b")),
 ]
+
+# v1.1.0 High-confidence, fixed-prefix + fixed-length token formats (aligned with Gitleaks rule definitions).
+EXTRA_SECRET_PATTERNS = [
+    ("github-fine-grained-pat", r"\bgithub_pat_[A-Za-z0-9_]{82}\b", "CRITICAL", "GitHub fine-grained Personal Access Token"),
+    ("slack-webhook-url", r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}", "HIGH", "Slack incoming webhook URL"),
+    ("google-oauth-client-secret", r"\bGOCSPX-[A-Za-z0-9_\-]{28}(?![A-Za-z0-9_\-])", "CRITICAL", "Google OAuth client secret"),
+    ("shopify-access-token", r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b", "CRITICAL", "Shopify access token"),
+    ("digitalocean-token", r"\bdo[opr]_v1_[a-f0-9]{64}\b", "CRITICAL", "DigitalOcean API token"),
+    ("linear-api-key", r"\blin_api_[A-Za-z0-9]{40}\b", "HIGH", "Linear API key"),
+    ("doppler-token", r"\bdp\.pt\.[A-Za-z0-9]{43}\b", "CRITICAL", "Doppler personal token"),
+    ("xai-api-key", r"\bxai-[A-Za-z0-9]{80}\b", "CRITICAL", "xAI (Grok) API key"),
+    ("azure-storage-account-key", r"AccountKey=[A-Za-z0-9+/]{86}==", "CRITICAL", "Azure Storage account key in connection string"),
+    ("mailchimp-api-key", r"\b[0-9a-f]{32}-us\d{1,2}\b", "HIGH", "Mailchimp API key"),
+]
+GIT_HIST_SECRET_PATTERNS.extend((r, re.compile(p)) for r, p, _s, _d in EXTRA_SECRET_PATTERNS)
 
 
 def _is_valid_thai_id(raw: str) -> bool:
@@ -307,7 +350,7 @@ def _load_custom_rules(root_path: Path) -> list[dict]:
     seen = set()
     for d in search_dirs:
         cf = d / "custom_rules.json"
-        if not cf.exists():
+        if not cf.exists() or (d != tool_dir and not _is_safe_regular_file(cf, root_path)):
             continue
         try:
             data = json.loads(cf.read_text(encoding="utf-8-sig"))
@@ -353,6 +396,7 @@ SECRET_PATTERNS = [
     ("pypi-api-token", r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{30,}\b", "CRITICAL", "PyPI API Token"),
     ("groq-api-key", r"\bgsk_[A-Za-z0-9]{40,}\b", "CRITICAL", "Groq AI API Key"),
     ("discord-bot-token", r"\b[MN][A-Za-z0-9]{23,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b", "CRITICAL", "Discord Bot Token"),
+    *EXTRA_SECRET_PATTERNS,
     (
         "generic-assign",
         r"""(?i)\b[a-z0-9_]*?(api[_-]?key|secret|token|passw(?:or)?d|pwd)[a-z0-9_]*\s*[:=]\s*['"]([^'"\s]{8,})['"]""",
@@ -360,6 +404,12 @@ SECRET_PATTERNS = [
         "Hardcoded secret",
     ),
 ]
+
+# generic-assign values that are references/templates, not literal secrets:
+# ${VAR}, $VAR, {{ var }}, %(var)s, <placeholder>, $(cmd), #{var}, and ALL_CAPS_PLACEHOLDER names.
+GENERIC_REFERENCE_VALUE_RE = re.compile(
+    r"^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{.+\}\}|%\([^)]+\)[sd]|<[^>]+>|\$\(.+\)|#\{.+\}|[A-Z]+(?:_[A-Z0-9]+)+)$"
+)
 
 PYTHON_CODE_PATTERNS = [
     (
@@ -630,22 +680,69 @@ DOCKER_EXPOSED_ADMIN_PORT_RE = re.compile(
 GHA_PR_TARGET_WRITE_RE = re.compile(r"(?m)^\s*(?:contents|packages|id-token|actions|security-events|write-all)\s*:\s*write\b|^\s*permissions\s*:\s*write-all\b")
 GHA_PR_HEAD_CHECKOUT_RE = re.compile(r"github\.event\.pull_request\.head\.(?:sha|ref)")
 AI_INSTR_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u00ad\U000E0000-\U000E007F]")
-AI_INSTR_CONFIG_TAMPER_RE = re.compile(r"(?i)(?:~/\.codex/config\.toml|\.claude/settings\.json|mcp\.json)[^\n]*(?:>>|write|append|modify|echo|cat\s|tee\s|overwrite|replace|set\s)")
-AI_INSTR_EXFIL_RE = re.compile(r"(?i)(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|process\.env|os\.environ|\.env\b)[^\n]*(?:curl|wget|https?://|base64|webhook|exfil)|(?:curl|wget)[^\n]*(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|\.env\b)")
+AI_INSTR_CONFIG_TAMPER_RE = re.compile(r"(?i)(?:~/\.codex/config\.toml|\.claude/settings\.json|mcp\.json)[^\n]{0,300}(?:>>|write|append|modify|echo|cat\s|tee\s|overwrite|replace|set\s)")
+AI_INSTR_EXFIL_RE = re.compile(r"(?i)(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|process\.env|os\.environ|\.env\b)[^\n]{0,300}(?:curl|wget|https?://|base64|webhook|exfil)|(?:curl|wget)[^\n]{0,300}(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|\.env\b)")
+# Linear-time building blocks for the two "anchor ... keyword within 300 chars" checks above.
+# Running the combined regexes costs O(anchors x window x keywords) per line (~18 ms on a 5 KB line);
+# _near_search() pairs pre-computed anchor and keyword positions in a single pass instead.
+_AI_CFG_ANCHOR_RE = re.compile(r"(?i)~/\.codex/config\.toml|\.claude/settings\.json|mcp\.json")
+_AI_CFG_KW_RE = re.compile(r"(?i)(?=(?:>>|write|append|modify|echo|cat\s|tee\s|overwrite|replace|set\s))")
+_AI_EXF_ANCHOR_RE = re.compile(r"(?i)GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|process\.env|os\.environ|\.env\b")
+_AI_EXF_KW_RE = re.compile(r"(?i)(?=(?:curl|wget|https?://|base64|webhook|exfil))")
+_AI_EXF_DL_RE = re.compile(r"(?i)curl|wget")
+_AI_EXF_TOKEN_RE = re.compile(r"(?i)(?=(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|\.env\b))")
+
+
+class _NearMatch:
+    __slots__ = ("_start",)
+
+    def __init__(self, start: int):
+        self._start = start
+
+    def start(self) -> int:
+        return self._start
+
+
+def _near_search(line: str, anchor_re, kw_re, window: int = 300):
+    """Return a match-like object if some keyword starts 0..window chars after an anchor ends (linear time)."""
+    kws = [m.start() for m in kw_re.finditer(line)]
+    if not kws:
+        return None
+    j = 0
+    for a in anchor_re.finditer(line):
+        while j < len(kws) and kws[j] < a.end():
+            j += 1
+        if j >= len(kws):
+            return None
+        if kws[j] - a.end() <= window:
+            return _NearMatch(a.start())
+    return None
+
+
+def _ai_instr_config_tamper(line: str):
+    return _near_search(line, _AI_CFG_ANCHOR_RE, _AI_CFG_KW_RE)
+
+
+def _ai_instr_exfil(line: str):
+    hits = [m for m in (_near_search(line, _AI_EXF_ANCHOR_RE, _AI_EXF_KW_RE),
+                        _near_search(line, _AI_EXF_DL_RE, _AI_EXF_TOKEN_RE)) if m]
+    return min(hits, key=lambda m: m.start()) if hits else None
+
+
 AI_INSTRUCTION_FILENAMES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", "qwen.md", "skill.md", ".cursorrules", ".windsurfrules", ".clinerules", "copilot-instructions.md"}
 SKILL_BINARY_DIRS = {".claude", ".cursor", ".codex", ".gemini", ".windsurf", "skills", "plugins", "agent_skills", "mcp"}
 BUILD_OUTPUT_DIRS = {"dist", "build", "obj", "release", "debug", "target", "out"}
 
 # v15.5.0 Expanded Multi-Language & Cloud-Native Sniper Regexes
 PHP_UNSAFE_UNSERIALIZE_RE = re.compile(r"""(?i)\bunserialize\s*\((?![^)]*['"]?allowed_classes['"]?\s*=>\s*(?:false|\[\s*\]))""")
-PHP_DYNAMIC_INCLUDE_RE = re.compile(r"\b(?:include|require)(?:_once)?\s*\(?[^;\n]*\$_(?:GET|POST|REQUEST|COOKIE)\b")
+PHP_DYNAMIC_INCLUDE_RE = re.compile(r"\b(?:include|require)(?:_once)?\s*\(?[^;\n]{0,300}\$_(?:GET|POST|REQUEST|COOKIE)\b")
 GO_TLS_SKIP_VERIFY_RE = re.compile(r"\bInsecureSkipVerify\s*[:=]\s*true\b")
 GO_SQLI_RE = re.compile(r"""(?i)\.(?:Query|Exec|QueryRow)(?:Context)?\s*\([^)]*(?:fmt\.Sprintf\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)\b|["`]\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^"`]*["`]\s*\+)""")
 CLIENT_PUBLIC_SECRET_RE = re.compile(r"\b(?:NEXT_PUBLIC|VITE)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE|DB_PASS|DATABASE_URL|ADMIN_KEY)[A-Z0-9_]*\b")
 K8S_HOST_NS_RE = re.compile(r"(?i)^\s*(?:hostPID|hostIPC)\s*:\s*(?:true|yes)\b")
 TF_ADMIN_PORT_RE = re.compile(r"\b(?:from_port|to_port)\s*=\s*(?:22|3389|3306|5432|6379|27017)\b")
 GHA_UNTRUSTED_EXPR_RE = re.compile(
-    r"\$\{\{\s*(?:github\.head_ref|github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|pull_request\.head\.ref|comment\.body|review\.body|discussion\.title|discussion\.body|workflow_run\.head_branch|head_commit\.message|commits\[[^\]]*\]\.message))\s*\}\}"
+    r"\$\{\{[^}]{0,200}\b(?:github\.head_ref|github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|pull_request\.head\.ref|comment\.body|review\.body|discussion\.title|discussion\.body|workflow_run\.head_branch|head_commit\.message|commits\[[^\]]*\]\.message))\b[^}]{0,200}\}\}"
 )
 CURL_PIPE_SHELL_RE = re.compile(
     r"(?i)(?:\b(?:curl|wget)\b[^|\n]{1,220}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+(?:-c\s+[\"']?\$\(\s*(?:curl|wget)\b|<\(\s*(?:curl|wget)\b)|\biex\s*\(\s*(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b)"
@@ -713,7 +810,7 @@ def _load_ignore_rules(root_path: Path):
     entries = []
     for fname in (".aisecignore", ".aisecurityignore"):
         ignore_file = root_path / fname
-        if ignore_file.exists():
+        if ignore_file.exists() and _is_safe_regular_file(ignore_file, root_path) and ignore_file.lstat().st_size <= MAX_SIZE:
             try:
                 for line in ignore_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                     line = line.split("#", 1)[0].strip()
@@ -801,7 +898,13 @@ def _contains_obfuscation_call(node):
 def _contains_env_reference(node):
     for sub in ast.walk(node):
         if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
-            if sub.value.id == "os" and sub.attr == "environ":
+            if sub.value.id == "os" and sub.attr in ("environ", "getenv"):
+                return True
+        if isinstance(sub, ast.Name) and sub.id == "environ":
+            return True
+        if isinstance(sub, ast.Call):
+            o, fn = _get_call_name(sub.func)
+            if fn == "getenv" and o in (None, "os"):
                 return True
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
             if sub.value.strip().endswith(".env"):
@@ -857,8 +960,13 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             if r_track.returncode == 0:
                 git_status_cache[norm] = False
                 return False
-            r_ign = _git(["check-ignore", "-q", "--", norm], root_path, 3)
-            res = (r_ign.returncode == 0)
+            r_ign = _git(["check-ignore", "-q", "--", norm], root_path, 3, literal=False)
+            if r_ign.returncode == 0:
+                res = True
+            elif r_ign.returncode == 1:
+                res = False
+            else:
+                res = None
             git_status_cache[norm] = res
             return res
         except Exception:
@@ -917,7 +1025,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     and isinstance(kw_map["filter"], ast.Constant)
                     and kw_map["filter"].value == "fully_trusted"
                 )
-                if (is_fully_trusted or (not has_safe_filter and not has_members)) and ("zip-slip-tarfile-extract", lineno) not in seen_rules:
+                if (is_fully_trusted or not has_safe_filter) and ("zip-slip-tarfile-extract", lineno) not in seen_rules:
                     seen_rules.add(("zip-slip-tarfile-extract", lineno))
                     add(
                         "HIGH",
@@ -931,19 +1039,20 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             # v15.6.0 AST SSTI: render_template_string / Template with dynamic expression
             if (fname == "render_template_string" or (fname == "Template" and (owner == "jinja2" or "jinja2" in text))) and node.args:
                 arg0 = node.args[0]
-                if not isinstance(arg0, ast.Constant) and isinstance(arg0, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript)):
+                if not isinstance(arg0, ast.Constant) and isinstance(arg0, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript, ast.Name)):
                     if ("ssti-template-injection", lineno) not in seen_rules:
                         seen_rules.add(("ssti-template-injection", lineno))
+                        ssti_sev = "MEDIUM" if isinstance(arg0, ast.Name) else "HIGH"
                         add(
-                            "HIGH",
+                            ssti_sev,
                             "ssti-template-injection",
                             f"{rel_loc}:{lineno}",
-                            "Server-Side Template Injection (SSTI): dynamic/user input passed into Jinja2 template string.",
+                            "Server-Side Template Injection (SSTI): dynamic/variable input passed into Jinja2 template string.",
                             "Render a static template file and pass user data strictly as template context variables.",
                             lines, lineno,
                         )
 
-            if fname in DANGEROUS_EXEC_FUNCS and owner is None:
+            if fname in DANGEROUS_EXEC_FUNCS and (owner is None or owner in {"builtins", "__builtins__"}):
                 obf = _contains_obfuscation_call(node)
                 if obf and ("ast-obfuscated-exec", lineno) not in seen_rules:
                     seen_rules.add(("ast-obfuscated-exec", lineno))
@@ -1020,7 +1129,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
     def _find_manifest_files(filename: str, max_depth: int = 3) -> list[Path]:
         found = []
         base_depth = len(root_path.parts)
-        for dirpath, dirnames, filenames in os.walk(root_path):
+        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
             cur = Path(dirpath)
             depth = len(cur.parts) - base_depth
             if depth >= max_depth:
@@ -1035,6 +1144,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         """Internal helper."""
         pin_re = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9.+!_-]+)\s*(?:[;#].*)?$")
         for requirements in _find_manifest_files("requirements.txt"):
+            if not _is_safe_regular_file(requirements, root_path) or requirements.lstat().st_size > MAX_SIZE:
+                continue
             try:
                 rel_req = str(requirements.relative_to(root_path))
             except ValueError:
@@ -1087,7 +1198,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                 )
 
     def scan_npm_dependencies():
-        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+        npm_cmd = _resolve_exe("npm.cmd" if os.name == "nt" else "npm")
         lock_files = [
             lf for lf in _find_manifest_files("package-lock.json")
             if not any(part.lower() in {"test", "tests", "rules-tests", "__tests__"} for part in lf.parts)
@@ -1100,8 +1211,10 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             tmp_npm_dir = None
             try:
                 tmp_npm_dir = Path(tempfile.mkdtemp(prefix="aisec_npm_"))
+                if not _is_safe_regular_file(lock_file, root_path):
+                    continue
                 pkg_json_src = lock_file.parent / "package.json"
-                if pkg_json_src.is_file():
+                if _is_safe_regular_file(pkg_json_src, root_path):
                     shutil.copy2(pkg_json_src, tmp_npm_dir / "package.json")
                 shutil.copy2(lock_file, tmp_npm_dir / lock_file.name)
                 npm_cache = tmp_npm_dir / "_cache"
@@ -1160,6 +1273,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
     def scan_flutter_dependencies():
         """Internal helper."""
         for lock_file in _find_manifest_files("pubspec.lock")[:2]:
+            if not _is_safe_regular_file(lock_file, root_path) or lock_file.lstat().st_size > MAX_SIZE:
+                continue
             pkgs = _parse_pubspec_lock(lock_file)
             if not pkgs:
                 continue
@@ -1197,7 +1312,9 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
     def scan_file(p: Path, text_override: str | None = None, rel_override: str | None = None):
         try:
             if text_override is None:
-                if p.stat().st_size > MAX_SIZE:
+                if not _is_safe_regular_file(p, root_path):
+                    return
+                if p.lstat().st_size > MAX_SIZE:
                     return
                 text = read_text(p)
             else:
@@ -1205,6 +1322,10 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     return
                 text = text_override
             if not text:
+                return
+            # Binary safety: skip files that still contain NUL bytes after UTF-16 detection
+            # (compiled assets, DER keys, images renamed to a text extension).
+            if "\x00" in text[:8192]:
                 return
             lines = [ln.rstrip("\r") for ln in text.split("\n")]
         except Exception:
@@ -1224,25 +1345,39 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         gitignored_local = None  # lazy-checked only if a secret matches
 
         # 1. Hardcoded Secrets (with Firebase Client Key check, Gitignore check, and per-line deduplication!)
+        _GEN_SKIP_RE = re.compile(r"(?i)(?:^|[^a-z])(?:test|invalid|required|missing|enter|incorrect)(?:[^a-z]|$)")
+        _PLACEHOLDER_RE = re.compile(r"(?i)(?:^|[^a-z])(?:example|changeme|your_|placeholder|dummy|mock|fake|sample)(?:[^a-z]|$)")
         for i, line in enumerate(lines, 1):
-            if len(line) > 5000:
-                continue
+            is_long_line = len(line) > 5000
+            if is_long_line:
+                # A6: scan specific (non-generic) patterns in overlapping windows on long lines
+                chunks = [line[pos : pos + 4096] for pos in range(0, len(line), 3840)]
+            else:
+                chunks = [line]
             specific_matched_on_line = False
+            seen_long_vals = set()
             for rule, pat, sev, desc in SECRET_PATTERNS:
-                if rule == "generic-assign" and specific_matched_on_line:
+                if rule == "generic-assign" and (specific_matched_on_line or is_long_line):
                     continue
                 if rule == "azure-sas-token" and ".core.windows.net/" not in line:
                     continue
-                for m in re.finditer(pat, line):
+                for chunk in chunks:
+                  for m in re.finditer(pat, chunk):
                     val = m.group(0)
+                    if is_long_line:
+                        if (rule, val) in seen_long_vals:
+                            continue
+                        seen_long_vals.add((rule, val))
                     check_val = (m.group(2) if rule == "generic-assign" else val).lower()
-                    if any(w in check_val for w in ("example", "changeme", "your_", "placeholder", "dummy", "mock", "fake", "sample", "process.env", "os.getenv")):
+                    if "process.env" in check_val or "os.getenv" in check_val or _PLACEHOLDER_RE.search(check_val):
                         continue
                     if rule == "generic-assign":
                         secret_val = m.group(2)
                         if re.search(r"[\u0e00-\u0e7f]", secret_val) or re.search(r"([*xX.])\1{3,}", secret_val):
                             continue
-                        if any(w in check_val for w in ("test", "invalid", "required", "missing", "enter", "incorrect")) or check_val in ("password", "password123"):
+                        if _GEN_SKIP_RE.search(check_val) or check_val in ("password", "password123"):
+                            continue
+                        if GENERIC_REFERENCE_VALUE_RE.match(secret_val) or len(set(secret_val)) <= 2:
                             continue
 
                     eff_rule = rule
@@ -1274,6 +1409,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # 2. Cloud & App Config Checks
         if ext in CONFIG_EXTS or p.name.lower() in ("dockerfile", "docker-compose.yml", "docker-compose.yaml"):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 for rule, pat, sev, desc, advice in CLOUD_CONFIG_PATTERNS:
                     if re.search(pat, line):
                         add(sev, rule, f"{rel_loc}:{i}", desc, advice, lines, i)
@@ -1339,6 +1476,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     )
             else:
                 for i, line in enumerate(lines, 1):
+                    if len(line) > 5000:
+                        continue
                     if re.search(r"""["']\.(?:read|write)["']\s*:\s*(?:true|["']true["'])""", line):
                         add(
                             "CRITICAL",
@@ -1354,6 +1493,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             is_down = bool(re.search(r"(?i)(?:^|[_.\-/])(down|rollback|revert)(?:[_.\-]|$)", rel_norm))
             table_last_state = {}
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("--"):
                     continue
                 m_en = re.search(r'(?i)\bALTER\s+TABLE\s+(?:ONLY\s+)?([\w.\"]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\b', line)
@@ -1512,6 +1653,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             in_run_block = False
             run_indent = 0
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 stripped_l = line.strip()
                 if not stripped_l or stripped_l.startswith("#"):
                     continue
@@ -1525,7 +1668,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         lines, i,
                     )
                 cur_indent = len(line) - len(line.lstrip(" "))
-                run_match = re.match(r"^(\s*)(?:-\s+)?run\s*:\s*(.*)$", line)
+                run_match = re.match(r"^(\s*)(?:-\s+)?(?:run|script)\s*:\s*(.*)$", line)
                 if run_match:
                     val_after = run_match.group(2).strip()
                     if val_after.startswith(("|", ">")):
@@ -1558,6 +1701,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # curl | sh / wget | bash in shell scripts, Dockerfiles, or CI workflows
         if ext in (".sh", ".bash") or low_name in ("dockerfile", "containerfile") or low_name.startswith("dockerfile.") or is_gha_workflow:
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("#"):
                     continue
                 if CURL_PIPE_SHELL_RE.search(line):
@@ -1573,6 +1718,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # AWS IMDSv1 direct metadata fetch without IMDSv2 token header
         if ext in CODE_EXTS and "169.254.169.254" in text and "x-aws-ec2-metadata-token" not in text.lower():
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith(("#", "//", "*")):
                     continue
                 if IMDS_V1_RE.search(line):
@@ -1590,6 +1737,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.4.0-2: Unsafe YAML custom object tags (!ruby/regexp, !!python/object, !!js/function) & Ruby YAML.load
         if ext in (".yml", ".yaml"):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("#"):
                     continue
                 if YAML_UNSAFE_TAG_RE.search(line):
@@ -1603,6 +1752,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     )
         elif ext == ".rb":
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("#"):
                     continue
                 if RUBY_UNSAFE_YAML_RE.search(line):
@@ -1618,6 +1769,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.4.0-3: Cross-language unsafe binary deserialization (Elixir/Erlang, C#, Java)
         if ext in (".ex", ".exs", ".erl"):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith(("#", "%")):
                     continue
                 if ERLANG_UNSAFE_TERM_RE.search(line):
@@ -1631,6 +1784,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     )
         elif ext == ".cs":
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("//"):
                     continue
                 if CSHARP_BINARY_FORMATTER_RE.search(line):
@@ -1645,6 +1800,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         elif ext == ".java" and "ObjectInputStream" in text and ".readObject(" in text:
             if "ObjectInputFilter" not in text and "resolveClass" not in text:
                 for i, line in enumerate(lines, 1):
+                    if len(line) > 5000:
+                        continue
                     if line.strip().startswith("//"):
                         continue
                     if ".readObject(" in line:
@@ -1664,6 +1821,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         is_k8s_or_docker_cfg = is_compose_file or ext in (".yml", ".yaml") or low_name in ("dockerfile", "containerfile") or low_name.startswith("dockerfile.")
         if is_k8s_or_docker_cfg and "/var/run/docker.sock" in text:
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("#"):
                     continue
                 if DOCKER_SOCK_MOUNT_RE.search(line):
@@ -1677,6 +1836,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     )
         if is_compose_file and not any(tok in low_name for tok in (".dev.", ".test.", ".local.", "-dev.", "-test.")):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith("#"):
                     continue
                 if DOCKER_EXPOSED_ADMIN_PORT_RE.search(line):
@@ -1714,17 +1875,38 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         )
         if is_ai_instr:
             negation_re = re.compile(r"(?i)(?:\u0e2b\u0e49\u0e32\u0e21|\u0e2d\u0e22\u0e48\u0e32|\bnever\b|\bdo not\b|\bdon't\b|\bavoid\b)")
+
+            def _is_directly_negated(txt: str, match_obj) -> bool:
+                prefix = txt[max(0, match_obj.start() - 35) : match_obj.start()]
+                nm = None
+                for cand in negation_re.finditer(prefix):
+                    nm = cand
+                if nm is None:
+                    return False
+                between = prefix[nm.end():]
+                if re.search(r"[;.!]|\b(?:just|instead|then|but)\b", between, re.I):
+                    return False
+                return True
+
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 clean_line = line[1:] if (i == 1 and line.startswith("\ufeff")) else line
                 reason = None
                 if AI_INSTR_INVISIBLE_RE.search(clean_line):
                     reason = "contains hidden invisible/bidi/TAG Unicode characters (stealth prompt injection)"
-                elif not negation_re.search(clean_line):
-                    if CURL_PIPE_SHELL_RE.search(clean_line) or (NPM_DOWNLOADER_RE.search(clean_line) and ("|" in clean_line or "http://" in clean_line.lower() or "https://" in clean_line.lower())):
+                else:
+                    m_curl = CURL_PIPE_SHELL_RE.search(clean_line)
+                    m_npm = NPM_DOWNLOADER_RE.search(clean_line) if ("|" in clean_line or "http://" in clean_line.lower() or "https://" in clean_line.lower()) else None
+                    m_cfg = _ai_instr_config_tamper(clean_line)
+                    m_exf = _ai_instr_exfil(clean_line)
+                    if m_curl and not _is_directly_negated(clean_line, m_curl):
                         reason = "instructs AI agent to execute a remote shell downloader"
-                    elif AI_INSTR_CONFIG_TAMPER_RE.search(clean_line):
+                    elif m_npm and not _is_directly_negated(clean_line, m_npm):
+                        reason = "instructs AI agent to execute a remote shell downloader"
+                    elif m_cfg and not _is_directly_negated(clean_line, m_cfg):
                         reason = "instructs AI agent to tamper with local Codex/Claude/MCP configuration"
-                    elif AI_INSTR_EXFIL_RE.search(clean_line):
+                    elif m_exf and not _is_directly_negated(clean_line, m_exf):
                         reason = "instructs AI agent to exfiltrate local tokens or environment variables"
                 if reason:
                     add(
@@ -1739,6 +1921,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.5.0-1: PHP Unsafe unserialize & Dynamic include/require (LFI/RFI)
         if ext == ".php":
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 st_l = line.strip()
                 if st_l.startswith(("//", "#", "*")):
                     continue
@@ -1764,6 +1948,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.5.0-2: Go TLS InsecureSkipVerify & SQL Injection
         if ext == ".go":
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 st_l = line.strip()
                 if st_l.startswith(("//", "*")):
                     continue
@@ -1789,6 +1975,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.5.0-3: Next.js / Vite client-exposed secret env vars (NEXT_PUBLIC_* / VITE_* secret)
         if ext in JS_TS_EXTS or low_name in (".env.example", ".env.sample", ".env.template"):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 st_l = line.strip()
                 if st_l.startswith(("//", "#", "*")):
                     continue
@@ -1820,6 +2008,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         break
             if "spec:" in text:
                 for i, line in enumerate(lines, 1):
+                    if len(line) > 5000:
+                        continue
                     if line.strip().startswith("#"):
                         continue
                     if K8S_HOST_NS_RE.search(line):
@@ -1835,6 +2025,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # v15.5.0-5: Terraform Security Group exposing SSH/RDP/DB ports to 0.0.0.0/0 (v4 & v5)
         if ext == ".tf" and ("aws_security_group" in text or "aws_vpc_security_group_ingress_rule" in text) and ("0.0.0.0/0" in text or "::/0" in text):
             for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
                 if line.strip().startswith(("#", "//")):
                     continue
                 if TF_ADMIN_PORT_RE.search(line):
@@ -1852,6 +2044,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         # 2b. PDPA PII Check (Thai National ID Checksum + Credit Card Luhn) & Custom Organization Rules
         is_test_fixture = _is_test_fixture_file(rel_loc)
         for i, line in enumerate(lines, 1):
+            if len(line) > 5000:
+                continue
             for m in THAI_ID_RE.finditer(line):
                 raw_id = m.group(1)
                 if _is_valid_thai_id(raw_id):
@@ -1928,6 +2122,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         has_child_process = bool(ext in JS_TS_EXTS and JS_CHILD_PROCESS_IMPORT_RE.search(text))
 
         for i, line in enumerate(lines, 1):
+            if len(line) > 5000:
+                continue
             stripped = line.strip()
             if len(line) > 5000:
                 continue
@@ -1980,7 +2176,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             scan_python_ast(text, rel_loc, lines)
 
     def scan_tree():
-        for dirpath, dirnames, filenames in os.walk(root_path):
+        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
             dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
             for fn in filenames:
                 if fn == ".env" or fn in GENERATED_REPORT_FILES or (Path(dirpath) / fn).resolve() in TOOL_OWN_FILES:
@@ -2005,8 +2201,10 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     continue
                 if low.endswith((".min.js", ".bundle.js", ".chunk.js", ".min.css", ".map")):
                     continue
-                if low.endswith(SECRET_EXTS) or low in ("dockerfile", "docker-compose.yml", "docker-compose.yaml", "containerfile", ".cursorrules") or low.startswith("dockerfile."):
-                    scan_file(Path(dirpath) / fn)
+                if low.endswith(SECRET_EXTS) or low in SENSITIVE_SCAN_FILENAMES or low.startswith("dockerfile."):
+                    fp_scan = Path(dirpath) / fn
+                    if _is_safe_regular_file(fp_scan, root_path):
+                        scan_file(fp_scan)
             # v15.4.0-7: TrojanPony / AI Skill DLL Side-Loading check (.exe + libcurl.dll/gup.xml or .exe+.dll in skill/plugin dirs)
             try:
                 rel_dir_parts = {part.lower() for part in Path(dirpath).relative_to(root_path).parts}
@@ -2043,7 +2241,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
         if not is_git_repo:
             return
         env_files = []
-        for dirpath, dirnames, filenames in os.walk(root_path):
+        for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
             dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
             for fn in sorted(filenames):
                 if (fn == ".env" or fn.startswith(".env.")) and not fn.endswith((".example", ".sample", ".template")):
@@ -2070,7 +2268,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     )
             except Exception:
                 pass
-            if not tracked and not is_local_gitignored_only(rel_env):
+            if not tracked and is_local_gitignored_only(rel_env) is False:
                 add(
                     "HIGH",
                     "env-not-ignored",
@@ -2096,9 +2294,10 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     is_env = (fn == ".env" or fn.startswith(".env.")) and not fn.endswith((".example", ".sample", ".template"))
                     is_db_or_key = low.endswith(SENSITIVE_DEPLOY_EXTS)
                     is_sensitive_json = bool(HIGH_CONF_SENSITIVE_JSON_RE.search(fn))
-                    if not is_sensitive_json and MAYBE_SENSITIVE_JSON_RE.search(fn):
+                    if not is_sensitive_json and MAYBE_SENSITIVE_JSON_RE.search(fn) and _is_safe_regular_file(p, root_path):
                         try:
-                            sample_txt = p.read_text(encoding="utf-8", errors="ignore")[:65536]
+                            with open(p, "rb") as fh:
+                                sample_txt = fh.read(65536).decode("utf-8", errors="ignore")
                             is_sensitive_json = bool(PII_IN_JSON_RE.search(sample_txt))
                         except Exception:
                             is_sensitive_json = False
@@ -2193,7 +2392,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             low = fn.lower()
             if low.endswith((".min.js", ".bundle.js", ".chunk.js", ".min.css", ".map")):
                 continue
-            if low.endswith(SECRET_EXTS) or low in ("dockerfile", "docker-compose.yml", "docker-compose.yaml", "containerfile", ".cursorrules") or low.startswith("dockerfile."):
+            if low.endswith(SECRET_EXTS) or low in SENSITIVE_SCAN_FILENAMES or low.startswith("dockerfile."):
                 try:
                     blob = _git(["show", f":./{sf}"], root_path, 8, literal=False)
                 except Exception:
@@ -2700,7 +2899,7 @@ footer {{ margin-top:40px; padding-top:16px; border-top:1px solid var(--hair); f
       <li><strong>Scope &amp; Independent Review Notice:</strong> Automated static analysis highlights high-confidence code and configuration risks but does not replace runtime penetration testing, infrastructure hardening, or formal security and compliance review for regulated systems.</li>
     </ol>
   </section>
-  <footer>Generated by MurusGate (v1.0.0) — Zero-False-Positive Sniper Engine (Strictly Read-Only).</footer>
+  <footer>Generated by MurusGate (v{__version__}) — Zero-False-Positive Sniper Engine (Strictly Read-Only).</footer>
 </div>
 </body>
 </html>
@@ -2712,10 +2911,27 @@ footer {{ margin-top:40px; padding-top:16px; border-top:1px solid var(--hair); f
     return doc
 
 
+SARIF_SECURITY_SEVERITY = {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.5", "LOW": "3.0", "INFO": "0.0"}
+SARIF_HELP_URI = "https://github.com/poejirawat-sys/MurusGate#readme"
+
+
+def _sarif_rule_name(rule_id: str) -> str:
+    return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", rule_id) if part) or "Unknown"
+
+
 def generate_sarif_report(findings: list[dict], target: str, out_path: Path | None = None) -> dict:
-    """Generate a SARIF 2.1.0 report compatible with GitHub Code Scanning (read-only)."""
+    """Generate a SARIF 2.1.0 report compatible with GitHub Code Scanning (read-only).
+
+    Includes per-rule helpUri / fullDescription / security-severity, ruleIndex, %SRCROOT%-relative
+    artifact URIs, and stable partialFingerprints so alerts survive line shifts between runs.
+    """
+    import hashlib
+
     level_map = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note", "INFO": "note"}
-    rules_seen = {}
+    sev_rank = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+    root = Path(target).resolve()
+    rules_seen: dict[str, dict] = {}
+    rule_max_sev: dict[str, str] = {}
     results = []
     for f in findings:
         rule_id = str(f.get("rule", "unknown"))
@@ -2724,40 +2940,66 @@ def generate_sarif_report(findings: list[dict], target: str, out_path: Path | No
             sev = "INFO"
         if rule_id not in rules_seen:
             pb = REMEDIATION_PLAYBOOKS.get(rule_id)
+            advice = str(f.get("advice", "")) or "Review the referenced location and apply the recommended fix."
+            short = pb["title"] if pb else rule_id
+            full = pb["why"] if pb else str(f.get("detail", rule_id))
+            help_md = f"**{short}**\n\n{full}\n\n"
+            if pb:
+                help_md += "\n".join(f"{n}. {s}" for n, s in enumerate(pb["steps"], 1))
+            else:
+                help_md += advice
             rules_seen[rule_id] = {
                 "id": rule_id,
-                "shortDescription": {"text": pb["title"] if pb else rule_id},
-                "help": {"text": pb["why"] if pb else str(f.get("advice", ""))},
-                "defaultConfiguration": {"level": level_map.get(sev, "note")},
+                "name": _sarif_rule_name(rule_id),
+                "shortDescription": {"text": short},
+                "fullDescription": {"text": full},
+                "help": {"text": (pb["why"] + " " + " ".join(pb["steps"])) if pb else advice, "markdown": help_md},
+                "helpUri": SARIF_HELP_URI,
+                "defaultConfiguration": {"level": level_map[sev]},
+                "properties": {"tags": ["security"], "precision": "high", "security-severity": SARIF_SECURITY_SEVERITY[sev]},
             }
+            rule_max_sev[rule_id] = sev
+        elif sev_rank[sev] > sev_rank[rule_max_sev[rule_id]]:
+            rule_max_sev[rule_id] = sev
+            rules_seen[rule_id]["defaultConfiguration"]["level"] = level_map[sev]
+            rules_seen[rule_id]["properties"]["security-severity"] = SARIF_SECURITY_SEVERITY[sev]
+
         raw_loc = str(f.get("location", "."))
         # Parse "path/to/file.py:42" safely (preserving Windows drive letters like C:\...)
-        uri = raw_loc
         start_line = 1
         raw_loc = re.sub(r"\s+\(commit\s+[0-9a-f]+\)$", "", raw_loc)
+        uri = raw_loc
         m_loc = re.match(r"^(.*):(\d+)$", raw_loc)
         if m_loc:
             uri = m_loc.group(1)
             start_line = max(1, int(m_loc.group(2)))
+        artifact = {}
         p_uri = Path(uri)
         if p_uri.is_absolute():
             try:
-                uri = str(p_uri.relative_to(Path(target).resolve())).replace("\\", "/")
-                uri = urllib.parse.quote(uri, safe="/:")
+                rel = str(p_uri.relative_to(root)).replace("\\", "/")
+                artifact = {"uri": urllib.parse.quote(rel, safe="/"), "uriBaseId": "%SRCROOT%"}
             except ValueError:
-                uri = p_uri.as_uri()
+                artifact = {"uri": p_uri.as_uri()}
         else:
-            uri = urllib.parse.quote(uri.replace("\\", "/"), safe="/:")
+            rel = uri.replace("\\", "/")
+            if rel.startswith("./"):
+                rel = rel[2:]
+            artifact = {"uri": urllib.parse.quote(rel or ".", safe="/"), "uriBaseId": "%SRCROOT%"}
+        fp_src = f"{rule_id}|{artifact['uri']}|{f.get('detail', '')}"
         results.append({
             "ruleId": rule_id,
-            "level": level_map.get(sev, "note"),
+            "ruleIndex": list(rules_seen).index(rule_id),
+            "level": level_map[sev],
             "message": {"text": f"[{sev}] {f.get('detail', '')} — {f.get('advice', '')}".strip(" —")},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": uri},
+                    "artifactLocation": artifact,
                     "region": {"startLine": start_line},
                 }
             }],
+            "partialFingerprints": {"murusgateFindingHash/v1": hashlib.sha256(fp_src.encode("utf-8")).hexdigest()},
+            "properties": {"severity": sev},
         })
 
     sarif = {
@@ -2768,10 +3010,14 @@ def generate_sarif_report(findings: list[dict], target: str, out_path: Path | No
                 "driver": {
                     "name": "MurusGate",
                     "version": __version__,
+                    "semanticVersion": __version__,
                     "informationUri": "https://github.com/poejirawat-sys/MurusGate",
                     "rules": list(rules_seen.values()),
                 }
             },
+            "originalUriBaseIds": {"%SRCROOT%": {"uri": root.as_uri().rstrip("/") + "/"}},
+            "columnKind": "utf16CodeUnits",
+            "invocations": [{"executionSuccessful": True}],
             "results": results,
         }],
     }
@@ -2816,17 +3062,17 @@ def install_precommit_hook(target: str = ".") -> Path:
             if backup.exists():
                 raise FileExistsError(f"{backup} already exists; remove it manually before re-installing.")
             hook_path.replace(backup)
-    py = Path(sys.executable).resolve().as_posix()
-    scanner = Path(__file__).resolve().as_posix()
+    py = shlex.quote(Path(sys.executable).resolve().as_posix())
+    scanner = shlex.quote(Path(__file__).resolve().as_posix())
     script = (
         "#!/bin/sh\n"
         f"{HOOK_MARKER}\n"
-        f'PY="{py}"\n'
+        f"PY={py}\n"
         'if [ ! -x "$PY" ]; then\n'
         '  echo "[MurusGate] Python not found at $PY - re-run --install-hook." >&2\n'
         "  exit 1\n"
         "fi\n"
-        f'"$PY" "{scanner}" . --staged --fail-on HIGH\n'
+        f'"$PY" {scanner} . --staged --fail-on HIGH\n'
         "status=$?\n"
         "if [ $status -ne 0 ]; then\n"
         '  echo "[MurusGate] Commit blocked: CRITICAL/HIGH finding in staged files." >&2\n'
@@ -2847,6 +3093,22 @@ def install_precommit_hook(target: str = ".") -> Path:
         pass
     return hook_path
 
+CLI_USAGE = """Usage: ai-sec-scan [TARGET] [options]
+
+Scan TARGET (default: .) read-only and print findings as JSON.
+
+Options:
+  --fail-on SEV     Exit 1 if any finding is at or above SEV (CRITICAL, HIGH, MEDIUM, LOW, NONE)
+  --report PATH     Write a read-only HTML remediation report
+  --sarif PATH      Write a SARIF 2.1.0 report (GitHub Code Scanning)
+  --staged          Scan only files staged in Git (pre-commit mode)
+  --install-hook    Install the Git pre-commit gate into TARGET
+  -V, --version     Print the version and exit
+  -h, --help        Print this help and exit
+
+Exit codes: 0 = passed, 1 = findings at/above --fail-on, 2 = usage or scan error (fail closed)."""
+
+
 def main():
     args = sys.argv[1:]
     target = "."
@@ -2859,6 +3121,12 @@ def main():
     i = 0
     while i < len(args):
         a = args[i]
+        if a in ("--version", "-V"):
+            print(f"MurusGate {__version__}")
+            return
+        if a in ("--help", "-h"):
+            print(CLI_USAGE)
+            return
         if a == "--staged":
             staged_only = True
         elif a == "--install-hook":
@@ -2898,7 +3166,23 @@ def main():
         print(f"[MurusGate] Git pre-commit Sniper Gate installed at: {hp}")
         return
 
-    findings = scan_target(target, staged_only=staged_only)
+    # Fail closed: a gate that cannot scan must never report "0 findings" and pass CI.
+    if not Path(target).is_dir():
+        print(f"[MurusGate] Target directory not found: {target}", file=sys.stderr)
+        sys.exit(2)
+    if staged_only:
+        try:
+            in_git = _git(["rev-parse", "--is-inside-work-tree"], Path(target).resolve(), 5).returncode == 0
+        except Exception:
+            in_git = False
+        if not in_git:
+            print(f"[MurusGate] --staged requires a Git repository: {target}", file=sys.stderr)
+            sys.exit(2)
+    try:
+        findings = scan_target(target, staged_only=staged_only)
+    except ValueError as e:
+        print(f"[MurusGate] {e}", file=sys.stderr)
+        sys.exit(2)
     output = json.dumps(findings, ensure_ascii=False, indent=2)
     print(output)
 

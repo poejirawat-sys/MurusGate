@@ -87,6 +87,10 @@ NON_QUARANTINE_RULE_PREFIXES = (
 HOST = "127.0.0.1"
 PORT = 8765
 API_TOKEN = secrets.token_urlsafe(32)
+LAUNCH_NONCE = secrets.token_urlsafe(32)
+SESSION_COOKIE = secrets.token_urlsafe(32)
+_launch_nonce_lock = threading.Lock()
+_launch_nonce_used = False
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
 
@@ -108,16 +112,20 @@ latest_scan_result = {
 }
 
 
-def _load_env_vars():
+def _load_telegram_env() -> dict[str, str]:
+    vals = {}
     env_path = BASE / ".env"
     if not env_path.exists():
-        return
+        return vals
     for line in env_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        k = k.strip()
+        if k.startswith("TELEGRAM_"):
+            vals[k] = v.strip().strip('"').strip("'")
+    return vals
 
 
 def _calc_score(findings: list[dict]) -> int:
@@ -191,8 +199,17 @@ def append_history(proj: dict, findings: list[dict], timestamp: str):
         return hist
 
 
+def _default_project_root() -> Path:
+    if getattr(sys, "frozen", False) and BASE.name.lower() == "dist":
+        parent = BASE.parent.resolve()
+        if (parent / "ai_sec_scan.py").is_file() and (parent / "guardrails.py").is_file():
+            return parent
+    return BASE.resolve()
+
+
 def load_projects():
-    default = [{"name": f"{BASE.name} (Main Project)", "path": "."}]
+    def_root = _default_project_root()
+    default = [{"name": f"{def_root.name} (Main Project)", "path": "."}]
     with projects_lock:
         if not PROJECTS_FILE.exists():
             _write_json_atomic(PROJECTS_FILE, default)
@@ -223,7 +240,8 @@ def resolve_project(project_index=0):
         idx = 0
     proj = projects[idx]
     raw_path = Path(proj["path"])
-    target_path = (BASE / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
+    base_dir = _default_project_root() if str(proj["path"]).strip() == "." else BASE
+    target_path = (base_dir / raw_path).resolve() if not raw_path.is_absolute() else raw_path.resolve()
     return idx, {"name": proj["name"], "path": str(target_path), "raw_path": proj["path"], "index": idx}
 
 
@@ -333,11 +351,21 @@ def restore_quarantined_file(qid: str):
         orig_path = Path(entry["original_path"]).resolve()
         if orig_path.name in PROTECTED_FILENAMES:
             raise ValueError("Refused to restore over protected filename.")
+        known_roots = []
+        for idx_p in range(len(load_projects())):
+            try:
+                _, rp_info = resolve_project(idx_p)
+                known_roots.append(Path(rp_info["path"]).resolve())
+            except Exception:
+                pass
+        if not any(orig_path.is_relative_to(r) for r in known_roots):
+            raise ValueError("Refused to restore outside registered project directories.")
         expected_sha = str(entry.get("sha256", "")).strip().lower()
-        if expected_sha and len(expected_sha) == 64:
-            actual_sha = hashlib.sha256(locked_path.read_bytes()).hexdigest().lower()
-            if actual_sha != expected_sha:
-                raise ValueError("Quarantined file SHA-256 integrity mismatch.")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise ValueError("Quarantine entry missing valid 64-hex SHA-256 checksum.")
+        actual_sha = hashlib.sha256(locked_path.read_bytes()).hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise ValueError("Quarantined file SHA-256 integrity mismatch.")
         if orig_path.exists():
             raise ValueError(f"A file already exists at the restore destination: {orig_path}")
         orig_path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,9 +396,10 @@ def delete_quarantined_file(qid: str):
 
 
 def _get_telegram_creds() -> tuple[str, str]:
-    """Read Telegram bot credentials from .env first, falling back to local gitignored .telegram_config.json."""
-    tok = os.getenv("TELEGRAM_TOKEN", "").strip()
-    cid = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    """Read Telegram bot credentials from .env (TELEGRAM_* only) or env, falling back to .telegram_config.json."""
+    env_tg = _load_telegram_env()
+    tok = (env_tg.get("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")).strip()
+    cid = (env_tg.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
     if (not tok or not cid) and TELEGRAM_CFG_FILE.exists():
         cfg = _read_json_file(TELEGRAM_CFG_FILE, {})
         if isinstance(cfg, dict):
@@ -380,7 +409,6 @@ def _get_telegram_creds() -> tuple[str, str]:
 
 
 def send_telegram_summary(scan_data: dict):
-    _load_env_vars()
     token, chat_id = _get_telegram_creds()
     if not token or not chat_id:
         raise ValueError("TELEGRAM_TOKEN / TELEGRAM_CHAT_ID not configured in .env.")
@@ -475,6 +503,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
         return self.headers.get("Host", "") in allowed
 
+    def _cookie_name(self) -> str:
+        # Browsers share cookies across ports on the same host, so scope the name to this
+        # instance's port; otherwise a second MurusGate window would log out the first one.
+        return f"murusgate_session_{self.server.server_address[1]}"
+
+    def _session_cookie_ok(self) -> bool:
+        cookie_hdr = self.headers.get("Cookie", "")
+        for part in cookie_hdr.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == self._cookie_name() and secrets.compare_digest(v, SESSION_COOKIE):
+                return True
+        return False
+
     def _api_ok(self, is_post: bool) -> bool:
         if not self._host_ok():
             return False
@@ -522,7 +563,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
         data = json.loads(raw.decode("utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
 
+    def _safe_dispatch(self, handler, status: int):
+        """Run a request handler; on an unexpected error return a JSON error instead of dropping the socket."""
+        try:
+            return handler()
+        except (BrokenPipeError, ConnectionResetError):
+            return None
+        except Exception as e:
+            print(f"[server error] {self.command} {urlparse(self.path).path}: {type(e).__name__}: {e}")
+            try:
+                return self._json({"error": f"{type(e).__name__}: request could not be processed."}, status=status)
+            except Exception:
+                return None
+
     def do_GET(self):
+        return self._safe_dispatch(self._do_get, 500)
+
+    def do_POST(self):
+        return self._safe_dispatch(self._do_post, 400)
+
+    def _do_get(self):
         parsed = urlparse(self.path)
         p = parsed.path
         qs = parse_qs(parsed.query)
@@ -634,6 +694,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._json(latest_scan_result)
 
         if p == "/":
+            global _launch_nonce_used
+            launch_param = qs.get("launch", [""])[0]
+            if launch_param:
+                with _launch_nonce_lock:
+                    valid_launch = (not _launch_nonce_used) and secrets.compare_digest(launch_param, LAUNCH_NONCE)
+                    if valid_launch:
+                        _launch_nonce_used = True
+                if valid_launch:
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", f"{self._cookie_name()}={SESSION_COOKIE}; HttpOnly; SameSite=Strict; Path=/")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
+                return self._json({"error": "invalid or expired launch nonce"}, status=403)
+            if not self._session_cookie_ok():
+                msg = b"<!doctype html><html><body style='font-family:sans-serif;padding:2rem'><h2>MurusGate Session Required</h2><p>This browser does not have an active session for this MurusGate window.</p><p>Close this tab and start MurusGate again (Start-MurusGate.bat, MurusGate.exe, or <code>murusgate-dashboard</code>). It opens a new, authenticated window automatically.</p></body></html>"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._send_security_headers()
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
             if not HTML_FILE.exists():
                 self.send_error(404, "dashboard.html not found")
                 return
@@ -652,14 +736,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         self.send_error(404, "Not Found")
 
-    def do_POST(self):
+    def _do_post(self):
         if not self._api_ok(is_post=True):
             return self._json({"error": "forbidden"}, status=403)
 
         p = urlparse(self.path).path
 
         if p == "/api/scan":
-            data = self._read_json_body()
+            try:
+                data = self._read_json_body()
+            except Exception as e:
+                return self._json({"error": f"Invalid JSON body: {e}"}, status=400)
             try:
                 return self._json(run_full_scan(data.get("project", 0)))
             except ScanBusy as e:
@@ -772,13 +859,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main():
     no_browser = "--no-browser" in sys.argv
-    url = f"http://127.0.0.1:{PORT}/"
+    bind_port = int(os.environ.get("AISEC_PORT", "0"))
     try:
-        server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
-    except OSError:
-        if not no_browser:
-            webbrowser.open(url)
-        sys.exit(0)
+        server = ThreadingHTTPServer((HOST, bind_port), DashboardHandler)
+    except OSError as e:
+        print(f"[MurusGate] Failed to bind local server on {HOST}:{bind_port}: {e}", file=sys.stderr)
+        sys.exit(1)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/?launch={LAUNCH_NONCE}"
 
     try:
         latest_scan_result["guardrails"] = guardrails.run_self_tests()
@@ -788,7 +876,7 @@ def main():
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     print("=" * 56)
-    print("  MurusGate v1.0.0 — Pre-Launch Security Gate")
+    print("  MurusGate v1.1.0 — Pre-Launch Security Gate")
     print(f"  URL:        {url}")
     print(f"  Workspace:  {BASE}")
     print(f"  Quarantine: {QUARANTINE_DIR}")

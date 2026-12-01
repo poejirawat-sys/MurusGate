@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/murusgate-banner.png" alt="MurusGate — Pre-Launch Security Gate" width="760"></p>
 
-# MurusGate (v1.0.0 — Pre-Launch Security Gate for Code & AI Projects)
+# MurusGate (v1.1.0 — Pre-Launch Security Gate for Code & AI Projects)
 
 **Free Pre-Launch Security Check for Every Developer — Runs Strictly Inside Your Project Folder Before You Deploy Your Website or App**
 
@@ -31,12 +31,18 @@ python ai_sec_scan.py /path/to/your-project --fail-on HIGH
 # 3. Install the Git Pre-Commit Sniper Gate (blocks leaks before commit)
 python ai_sec_scan.py /path/to/your-project --install-hook
 
-# 4. Launch the Local Security Dashboard (http://127.0.0.1:8765)
+# 4. Launch the Local Security Dashboard (opens a one-time authenticated URL on a random local port;
+#    set AISEC_PORT=8765 to pin the port)
 python dashboard_server.py
 
-# 5. Run the Zero-FP Adversarial Sniper Self-Test Suite (20/20)
+# 5. Export SARIF 2.1.0 for GitHub Code Scanning (helpUri, security-severity, stable fingerprints)
+python ai_sec_scan.py /path/to/your-project --sarif murusgate.sarif
+
+# 6. Run the Adversarial Sniper Self-Test Suite
 python aisec_selftest_sniper.py
 ```
+
+**Exit codes:** `0` = passed, `1` = findings at or above `--fail-on`, `2` = usage or scan error (missing target, refused scope, or `--staged` outside a Git repository). The gate fails closed: it never reports a clean pass when it could not scan.
 
 ## GitHub Actions Usage (`action.yml`)
 
@@ -50,7 +56,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: poejirawat-sys/MurusGate@v1.0.0
+      - uses: poejirawat-sys/MurusGate@v1.1.0
         with:
           target: "."
           fail-on: "HIGH"
@@ -69,7 +75,7 @@ Custom organization rules are loaded from the tool directory (`custom_rules.json
 
 - **Strictly Project-Folder Scoped:** MurusGate only inspects the single project folder you point it to—it explicitly refuses to scan entire drives (`C:\`, `/`) or user home directories, so it never snoops on the rest of your computer.
 - **Strictly Read-Only Scanning:** The scanner never auto-edits your application code and never reads or prints `.env` files (the optional Dashboard Telegram notifier reads `.env` or `.telegram_config.json` only if you opt into Telegram alerts).
-- **Hardened Local Dashboard:** Bound strictly to `127.0.0.1` with per-session CSRF token (`X-AISec-Token`), Host/Origin checks, strict CSP, and project-scoped quarantine validation.
+- **Hardened Local Dashboard:** Bound strictly to `127.0.0.1` on a random port, opened via a one-time launch link that sets an `HttpOnly; SameSite=Strict` session cookie, plus a per-session API token (`X-AISec-Token`), Host/Origin checks, strict CSP, and project-scoped quarantine validation.
 
 ## Support This Project
 

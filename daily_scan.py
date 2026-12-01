@@ -22,13 +22,8 @@ import ai_sec_scan
 PROJECTS_FILE = BASE / "projects.json"
 
 
-def load_env_file():
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(BASE / ".env")
-        return
-    except ImportError:
-        pass
+def load_telegram_env() -> dict[str, str]:
+    vals = {}
     env_path = BASE / ".env"
     if env_path.exists():
         for line in env_path.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
@@ -36,12 +31,15 @@ def load_env_file():
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+            k = k.strip()
+            if k.startswith("TELEGRAM_"):
+                vals[k] = v.strip().strip('"').strip("'")
+    return vals
 
 
-load_env_file()
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+_TG_ENV = load_telegram_env()
+TELEGRAM_TOKEN = (_TG_ENV.get("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")).strip()
+TELEGRAM_CHAT_ID = (_TG_ENV.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
 
 
 def load_projects():

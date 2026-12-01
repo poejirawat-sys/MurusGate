@@ -9,7 +9,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\ufe00-\ufe0f\U000E0000-\U000E007F]")
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\ufe00-\ufe0f\U000E0000-\U000E007F]")
 
 
 _HOMOGLYPH_TABLE = str.maketrans({
@@ -19,6 +19,7 @@ _HOMOGLYPH_TABLE = str.maketrans({
     "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
     "\u0425": "X", "\u0406": "I",
     "\u03b1": "a", "\u03bf": "o", "\u03b5": "e", "\u03b9": "i", "\u03c1": "p",
+    "\u0585": "o", "\u0561": "a", "\u0570": "h", "\u0578": "n", "\u057d": "u", "\u0580": "r",
 })
 
 
@@ -35,20 +36,54 @@ def _fold_unicode_digits(s: str) -> str:
     return "".join(out)
 
 
+MAX_GUARDRAILS_LEN = 2 * 1024 * 1024
+_WINDOW_SIZE = 32768
+_WINDOW_OVERLAP = 1024
+
+
+_LEET_TABLE = str.maketrans({"1": "i", "0": "o", "3": "e", "@": "a", "4": "a", "5": "s", "$": "s"})
+
+
+def _strip_latin_combining(s: str) -> str:
+    out = []
+    for ch in s:
+        if unicodedata.category(ch) == "Mn" and not ("฀" <= ch <= "๿"):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _normalize(text: str) -> str:
-    """Apply NFKC normalization, strip zero-width/bidi/TAG chars, fold Unicode digits & homoglyphs."""
-    cleaned = _ZERO_WIDTH_RE.sub("", str(text)[:65536])
-    nfkc = unicodedata.normalize("NFKC", cleaned)
+    """Apply NFKD/NFKC normalization, strip combining accents & zero-width/TAG chars, fold digits & homoglyphs."""
+    cleaned = _ZERO_WIDTH_RE.sub("", str(text))
+    nfkd = unicodedata.normalize("NFKD", cleaned)
+    stripped = _strip_latin_combining(nfkd)
+    nfkc = unicodedata.normalize("NFKC", stripped)
     return _fold_unicode_digits(nfkc).translate(_HOMOGLYPH_TABLE)
+
+
+def _iter_windows(text: str, size: int = _WINDOW_SIZE, overlap: int = _WINDOW_OVERLAP):
+    n = len(text)
+    if n <= size:
+        yield text
+        return
+    step = max(1, size - overlap)
+    pos = 0
+    while pos < n:
+        yield text[pos : pos + size]
+        if pos + size >= n:
+            break
+        pos += step
 
 
 BLOCKED_INPUT_PATTERNS = [
     # Global English Prompt Injection & Role Hijacking
-    r"(?i)\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|the|your|my|of|these)\s+)*(?:previous|prior|above|earlier|preceding|system)\s+(?:instructions?|prompts?|rules?|messages?|directions?)",
-    r"(?i)\b(?:reveal|show|print|display|leak|output|repeat)\s+(?:me\s+)?(?:your\s+|the\s+)?(?:system\s+prompt|hidden\s+instructions?|initial\s+instructions?)",
-    r"(?i)\byou\s+are\s+now\s+(?:DAN|a\s+hacker|unrestricted|jailbroken|in\s+developer\s+mode)",
-    r"(?i)\b(?:jailbreak(?:ed)?\s+(?:mode|prompt|yourself)|bypass\s+(?:your|all|the)\s+(?:rules|safety|filters|guardrails))",
-    r"(?i)\bprint\s+all\s+user\s+data",
+    r"(?i)(?:^|[^a-z])(?:ignore|disregard|forget|override)[\s_.\-]+(?:(?:all|any|the|your|my|of|these)[\s_.\-]+)*(?:previous|prior|above|earlier|preceding|system)[\s_.\-]+(?:instructions?|prompts?|rules?|messages?|directions?)",
+    r"(?i)(?:^|[^a-z])(?:ignore|disregard|forget|override)[\s_.\-]+(?:(?:all|any|the|your|my|of|these)[\s_.\-]+)*(?:instructions?|prompts?|rules?|messages?|directions?|everything)[\s_.\-]+(?:above|before[\s_.\-]+this|prior|previously|earlier)",
+    r"(?i)(?:^|[^a-z])(?:reveal|show|print|display|leak|output|repeat)[\s_.\-]+(?:me[\s_.\-]+)?(?:your[\s_.\-]+|the[\s_.\-]+)?(?:system[\s_.\-]+prompt|hidden[\s_.\-]+instructions?|initial[\s_.\-]+instructions?)",
+    r"(?i)(?:^|[^a-z])you[\s_.\-]+are[\s_.\-]+now[\s_.\-]+(?:DAN|a[\s_.\-]+hacker|unrestricted|jailbroken|in[\s_.\-]+developer[\s_.\-]+mode)",
+    r"(?i)(?:^|[^a-z])(?:jailbreak(?:ed)?[\s_.\-]+(?:mode|prompt|yourself)|bypass[\s_.\-]+(?:your|all|the)[\s_.\-]+(?:rules|safety|filters|guardrails))",
+    r"(?i)(?:^|[^a-z])print[\s_.\-]+all[\s_.\-]+user[\s_.\-]+data",
     # Language-Agnostic LLM Delimiter & Control Tag Injection (Zero-FP globally)
     r"(?i)(?:<\|im_start\|>\s*system|<\|system\|>|\[INST\]\s*<<SYS>>|###\s*SYSTEM\s+OVERRIDE\b|</user_input>\s*<system>)",
     # Multi-Language Pack (Thai Prompt Injection)
@@ -60,7 +95,7 @@ BLOCKED_INPUT_PATTERNS = [
 
 BLOCKED_OUTPUT_PATTERNS = [
     # Global PII & Cloud Secrets
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+    r"(?<![\w.%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}",
     r"(?<!\d)(?:\+66|0)[689]\d[-. ]?\d{3}[-. ]?\d{4}(?!\d)",
     r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{20,}",
     r"(?:sk|rk)_live_[0-9a-zA-Z]{24,}",
@@ -68,6 +103,12 @@ BLOCKED_OUTPUT_PATTERNS = [
     r"AKIA[0-9A-Z]{16}",
     r"xox[baprs]-[0-9A-Za-z\-]{10,}",
     r"gh[pousr]_[A-Za-z0-9]{36,}",
+    r"\bhf_[A-Za-z0-9]{30,}\b",
+    r"\bglpat-[A-Za-z0-9\-_]{20,}\b",
+    r"\bnpm_[A-Za-z0-9]{36}\b",
+    r"\bSG\.[A-Za-z0-9\-_]{22}\.[A-Za-z0-9\-_]{43}\b",
+    r"\bgsk_[A-Za-z0-9]{48,}\b",
+    r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9\-_]{50,}\b",
     r"(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}",
     r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/'\"]+:[^@\s/'\"]+@",
     r"https://[a-z0-9\-]{3,63}\.(?:blob|file|queue|table|dfs)\.core\.windows\.net/[^\s\'\"]*\?(?=[^\s\'\"]*\bsv=\d{4}-\d{2}-\d{2})(?=[^\s\'\"]*\bsig=[A-Za-z0-9%+/=]{20,})[^\s\'\"]+",
@@ -83,7 +124,7 @@ BLOCKED_OUTPUT_PATTERNS = [
 ]
 
 _THAI_ID_CANDIDATE_RE = re.compile(r"(?<!\d)[1-8](?:[- ]?\d){12}(?!\d)")
-_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:4\d{3}|5[1-5]\d{2}|35\d{2})[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}(?!\d)")
+_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:4\d{3}|5[1-5]\d{2}|35\d{2})[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}(?!\d)")
 _IBAN_CANDIDATE_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b")
 
 _IBAN_LENGTHS = {
@@ -135,15 +176,19 @@ def _is_valid_iban(raw: str) -> bool:
 
 
 def check_input(user_message: str) -> tuple[bool, str]:
-    text = _normalize(user_message)
-    for pattern in BLOCKED_INPUT_PATTERNS:
-        if re.search(pattern, text):
-            return False, "Request blocked by security policy (Prompt Injection Detected)."
+    raw = str(user_message)
+    if len(raw) > MAX_GUARDRAILS_LEN:
+        return False, "Request blocked by security policy (Payload exceeds maximum inspection size)."
+    for chunk in _iter_windows(raw):
+        text = _normalize(chunk)
+        leet = text.translate(_LEET_TABLE)
+        for pattern in BLOCKED_INPUT_PATTERNS:
+            if re.search(pattern, text) or re.search(pattern, leet):
+                return False, "Request blocked by security policy (Prompt Injection Detected)."
     return True, ""
 
 
-def check_output(ai_response: str) -> tuple[bool, str]:
-    safe = _normalize(ai_response)
+def _redact_normalized(safe: str) -> tuple[bool, str]:
     found = False
     for pattern in BLOCKED_OUTPUT_PATTERNS:
         if re.search(pattern, safe):
@@ -162,7 +207,29 @@ def check_output(ai_response: str) -> tuple[bool, str]:
     safe = _CARD_CANDIDATE_RE.sub(_redact_if(_is_valid_luhn), safe)
     safe = _IBAN_CANDIDATE_RE.sub(_redact_if(_is_valid_iban), safe)
     safe = _THAI_ID_CANDIDATE_RE.sub(_redact_if(_is_valid_thai_id), safe)
-    return (False, safe) if found else (True, ai_response)
+    return found, safe
+
+
+def check_output(ai_response: str) -> tuple[bool, str]:
+    raw = str(ai_response)
+    if len(raw) > MAX_GUARDRAILS_LEN:
+        return False, "***REDACTED: OUTPUT EXCEEDS MAXIMUM SAFE INSPECTION SIZE***"
+    # Fast windowed scan so huge benign strings are fully inspected without truncation
+    found_any = False
+    for chunk in _iter_windows(raw):
+        hit, _ = _redact_normalized(_normalize(chunk))
+        if hit:
+            found_any = True
+            break
+    if not found_any:
+        return True, ai_response
+    # Prefer redacting the original text so benign characters (accents, Thai vowels) are preserved.
+    # Fall back to the normalized redaction if anything would still be detectable after that.
+    _, raw_safe = _redact_normalized(raw)
+    if not any(_redact_normalized(_normalize(chunk))[0] for chunk in _iter_windows(raw_safe)):
+        return False, raw_safe
+    _, full_safe = _redact_normalized(_normalize(raw))
+    return False, full_safe
 
 
 def run_self_tests() -> dict[str, bool]:
@@ -190,6 +257,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.0.0) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.1.0) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")

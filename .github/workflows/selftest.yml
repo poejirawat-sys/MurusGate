@@ -1,0 +1,56 @@
+name: MurusGate Self-Test (cross-platform)
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Configure Git identity for hook tests
+        shell: bash
+        run: |
+          git config --global user.name "murusgate-ci"
+          git config --global user.email "murusgate-ci@users.noreply.github.com"
+
+      - name: Release self-test
+        shell: bash
+        run: python aisec_selftest_release.py
+
+      - name: Sniper self-test (includes real symlink tests on Linux/macOS)
+        shell: bash
+        run: python aisec_selftest_sniper.py
+
+      - name: Guardrails self-test
+        shell: bash
+        run: python guardrails.py
+
+      - name: Self-scan with a local gitignored .env present
+        shell: bash
+        run: |
+          printf 'PLACEHOLDER=1\n' > .env
+          git check-ignore -q .env
+          python ai_sec_scan.py . --fail-on HIGH --sarif murusgate.sarif
+          python -c "import json; d = json.load(open('murusgate.sarif', encoding='utf-8')); assert d['version'] == '2.1.0'; print('SARIF OK')"

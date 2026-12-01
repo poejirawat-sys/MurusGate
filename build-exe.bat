@@ -16,7 +16,7 @@ del /F /Q "MurusGate.spec" >nul 2>&1
 python -m pip show pyinstaller >nul 2>&1
 if errorlevel 1 (
     echo [1/3] Installing PyInstaller...
-    python -m pip install pyinstaller
+    python -m pip install "pyinstaller==6.22.3"
 ) else (
     echo [1/3] PyInstaller is already installed.
 )
