@@ -3,6 +3,7 @@ import ast
 import base64
 import bisect
 import fnmatch
+import functools
 import hashlib
 import html
 import json
@@ -20,7 +21,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 SKIP_DIRS = {
     ".git",
@@ -38,7 +39,7 @@ SKIP_DIRS = {
     "coverage",
 }
 SKIP_DIR_PREFIXES = ("_backup", "backup", ".backup")
-DEV_SCRIPT_DIRS = {"scripts", "tools", "dev", "bin", "tests", "__tests__"}
+DEV_SCRIPT_DIRS = {"scripts", "tools", "dev", "bin", "test", "tests", "__tests__", "spec", "specs", "e2e", "integration"}
 
 SKIP_FILES = {
     "ai_sec_scan.py",
@@ -110,15 +111,23 @@ def _resolve_exe(name: str) -> str:
     return found or name
 
 
+@functools.lru_cache(maxsize=8192)
+def _resolved_dir(dir_str: str) -> Path:
+    return Path(dir_str).resolve()
+
+
 def _is_safe_regular_file(p: Path, root_path: Path) -> bool:
-    """Reject symlinks, FIFOs/device nodes, and paths escaping root_path."""
+    """Reject symlinks, FIFOs/device nodes, and paths escaping root_path.
+
+    One lstat() covers both the symlink and the regular-file checks. Because the file itself is then
+    known not to be a link, resolving its parent folder (cached per folder) is enough to detect a
+    junction/symlinked directory escaping the project, without a resolve() call per file.
+    """
     try:
-        if p.is_symlink():
-            return False
         st = p.lstat()
-        if not stat.S_ISREG(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             return False
-        return p.resolve().is_relative_to(root_path.resolve())
+        return _resolved_dir(str(p.parent)).is_relative_to(_resolved_dir(str(root_path)))
     except Exception:
         return False
 
@@ -180,8 +189,21 @@ def _run_killable(cmd, cwd, timeout, env=None):
 
 INLINE_IGNORE_RE = re.compile(r"aisec-ignore(?:\s*:\s*([a-zA-Z0-9_*,\-\s]+))?", re.I)
 
-THAI_ID_RE = re.compile(r"(?<!\d)([1-8](?:-?\d){12})(?!\d)")
-CARD_RE = re.compile(r"(?<!\d)((?:4\d{3}|5[1-5]\d{2}|35\d{2})[- ]?\d{4}[- ]?\d{4}[- ]?\d{4})(?!\d)")
+# Not adjacent to letters/digits/underscore, so digit runs inside hex hashes, UUIDs, and identifiers
+# (e.g. "...6ec7f505aa522f87ff8662409309224dc8") are never read as a national ID or card number.
+THAI_ID_RE = re.compile(r"(?<![0-9A-Za-z_])([1-8](?:-?\d){12})(?![0-9A-Za-z_])")
+CARD_RE = re.compile(r"(?<![0-9A-Za-z_])((?:4\d{3}|5[1-5]\d{2}|35\d{2})[- ]?\d{4}[- ]?\d{4}[- ]?\d{4})(?![0-9A-Za-z_])")
+# A bare 13-digit value next to a time-like key is a millisecond epoch timestamp, not a Thai ID.
+EPOCH_MS_CONTEXT_RE = re.compile(
+    r"(?i)(?:time|date|when|epoch|millis|_at\b|At\b|\bts\b|created|updated|modified|expires?|expiry|timestamp|lastmod|mtime)"
+)
+
+
+def _looks_like_epoch_ms(raw: str, line: str) -> bool:
+    if not raw.isdigit() or len(raw) != 13:
+        return False
+    # 2001-09-09 .. 2100-01-01 in milliseconds
+    return 1_000_000_000_000 <= int(raw) <= 4_102_444_800_000 and bool(EPOCH_MS_CONTEXT_RE.search(line))
 PDPA_DATA_FILE_RE = re.compile(
     r"(?i)(customer|client|member|employee|payroll|juristic|pdpa|contact|salary|tax|legal|patient).*\.(csv|xlsx|xls)$"
 )
@@ -217,7 +239,7 @@ EXTRA_SECRET_PATTERNS = [
     ("xai-api-key", r"\bxai-[A-Za-z0-9]{80}\b", "CRITICAL", "xAI (Grok) API key"),
     ("azure-storage-account-key", r"AccountKey=[A-Za-z0-9+/]{86}==", "CRITICAL", "Azure Storage account key in connection string"),
     ("mailchimp-api-key", r"\b[0-9a-f]{32}-us\d{1,2}\b", "HIGH", "Mailchimp API key"),
-    # v1.2.0 Modern AI / SaaS / Cloud / APAC fixed-prefix tokens (Zero-FP)
+    # v1.2.0 Modern AI / SaaS / Cloud / APAC fixed-prefix tokens (high precision)
     ("openrouter-api-key", r"\bsk-or-v1-[a-f0-9]{64}\b", "CRITICAL", "OpenRouter API key"),
     ("perplexity-api-key", r"\bpplx-[A-Za-z0-9]{48}\b", "CRITICAL", "Perplexity AI API key"),
     ("replicate-api-token", r"\br8_[A-Za-z0-9]{37}\b", "CRITICAL", "Replicate API token"),
@@ -289,7 +311,10 @@ def _is_valid_luhn(raw: str) -> bool:
 
 
 
-TEST_FIXTURE_DIRS = {"test", "tests", "__tests__", "spec", "specs", "fixtures", "mocks", "__mocks__"}
+TEST_FIXTURE_DIRS = {"test", "tests", "__tests__", "spec", "specs", "fixtures", "mocks", "__mocks__", "e2e", "integration"}
+# Documentation / example / archived code: real issues there are worth a note, but should not block a
+# release gate at full severity (see _example_or_test_context and add()).
+EXAMPLE_DIRS = {"docs", "docs_src", "doc", "examples", "example", "samples", "sample", "_archived", "demo", "demos", "tutorial", "tutorials"}
 TEST_FIXTURE_FILE_RE = re.compile(
     r"(?i)(?:^test[_-]|[_.-](?:test|spec)\.|test[-_]?vectors|fixtures?|mock|sample)"
 )
@@ -301,6 +326,63 @@ def _is_test_fixture_file(rel_loc: str) -> bool:
         return True
     fname = parts[-1] if parts else ""
     return bool(TEST_FIXTURE_FILE_RE.search(fname))
+
+
+_QUOTED_STRING_RE = re.compile(r"""(?P<prefix>\b[rRbBuUfF]{1,2})?(?P<q>["'`])(?P<body>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)""")
+
+
+def _blank_string_literals(line: str) -> str:
+    """Blank out literal string text but keep interpolated fields (f-string {x}, JS template ${x}).
+
+    Used to tell `print(f"token: {auth_token}")` (prints a secret) from
+    `print("Set ANTHROPIC_API_KEY=...")` (instructions that merely mention a variable name).
+    """
+    def _repl(m):
+        prefix = (m.group("prefix") or "").lower()
+        q = m.group("q")
+        body = m.group("body")
+        if "f" in prefix:
+            kept = " ".join(re.findall(r"\{([^{}]*)\}", body))
+        elif q == "`":
+            kept = " ".join(re.findall(r"\$\{([^{}]*)\}", body))
+        else:
+            kept = ""
+        return f"{q}{kept}{q}"
+    return _QUOTED_STRING_RE.sub(_repl, line)
+
+
+def _python_multiline_string_lines(text: str, tree=None) -> set[int]:
+    """Line numbers inside multi-line plain (non f-) string literals such as docstrings.
+
+    Line-based code/config rules skip these lines (an example like 'DEBUG = True' inside a docstring is
+    not configuration). Secret scanning does NOT use this: a real key in a docstring is still leaked.
+    """
+    if '"""' not in text and "'''" not in text and "\\\n" not in text and "\\\r\n" not in text:
+        return set()
+    if tree is None:
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, TypeError):
+            return set()
+    skip: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            start, end = getattr(node, "lineno", 0), getattr(node, "end_lineno", 0) or 0
+            if end > start:
+                skip.update(range(start, end + 1))
+    return skip
+
+
+def _example_or_test_context(loc: str) -> str | None:
+    """Return a label if a finding location is inside docs/example/archived or test code, else None."""
+    path = re.sub(r"\s+\(commit\s+[0-9a-f]+\)$", "", str(loc))
+    path = re.sub(r":\d+$", "", path).replace("\\", "/")
+    parts = [p.lower() for p in Path(path).parts[:-1]]
+    if any(p in EXAMPLE_DIRS for p in parts):
+        return "[Example/Docs]"
+    if _is_test_fixture_file(path):
+        return "[Test]"
+    return None
 
 
 def _is_obvious_dummy_thai_id(raw: str) -> bool:
@@ -417,7 +499,7 @@ def _parse_go_sum(lock_path: Path) -> list[tuple[str, str]]:
 
 
 def _has_catastrophic_backtracking(pattern: str) -> bool:
-    """Linear-time structural regex analyzer for ReDoS nested quantifiers & overlapping alternations (Zero-FP)."""
+    """Linear-time structural regex analyzer for ReDoS nested quantifiers & overlapping alternations (tuned for low false positives)."""
     if not pattern or len(pattern) > 1000:
         return False
     # Parse top-level & nested groups while skipping escapes and [...] char classes
@@ -892,6 +974,55 @@ SECRET_PATTERNS = [
     ),
 ]
 
+SECRET_PATTERNS_COMPILED = [(r, re.compile(p), s, d) for r, p, s, d in SECRET_PATTERNS]
+# A literal substring that EVERY match of the pattern must contain. A plain `in` check per line is far
+# cheaper than running the regex, and most lines contain none of these, so the regex is skipped.
+# Rules without a fixed literal (telegram, discord, generic-assign) always run their regex.
+SECRET_LITERAL_HINTS: dict[str, tuple[str, ...]] = {
+    "google-api-key": ("AIza",), "openai-key": ("sk-",), "anthropic-key": ("sk-ant-",),
+    "stripe-live-key": ("_live_",), "aws-access-key": ("AKIA",), "aws-session-key": ("ASIA",),
+    "github-token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), "slack-token": ("xox",),
+    "db-uri-password": ("://",), "azure-sas-token": (".core.windows.net/",), "private-key": ("PRIVATE KEY-----",),
+    "huggingface-token": ("hf_",), "gitlab-pat": ("glpat-",), "sendgrid-api-key": ("SG.",), "twilio-api-key": ("SK",),
+    "npm-access-token": ("npm_",), "pypi-api-token": ("pypi-",), "groq-api-key": ("gsk_",),
+    "github-fine-grained-pat": ("github_pat_",), "slack-webhook-url": ("hooks.slack.com",),
+    "google-oauth-client-secret": ("GOCSPX-",), "shopify-access-token": ("shp",), "digitalocean-token": ("_v1_",),
+    "linear-api-key": ("lin_api_",), "doppler-token": ("dp.pt.",), "xai-api-key": ("xai-",),
+    "azure-storage-account-key": ("AccountKey=",), "mailchimp-api-key": ("-us",), "openrouter-api-key": ("sk-or-v1-",),
+    "perplexity-api-key": ("pplx-",), "replicate-api-token": ("r8_",), "resend-api-key": ("re_",),
+    "supabase-pat": ("sbp_",), "planetscale-token": ("pscale_",), "posthog-personal-api-key": ("phx_",),
+    "hashicorp-vault-token": ("hvs.",), "databricks-token": ("dapi",), "omise-live-secret-key": ("skey_live_",),
+    "age-secret-key": ("AGE-SECRET-KEY-1",),
+    "telegram-bot-token": (":",),
+    "discord-bot-token": (".",),
+}
+
+# Rules whose severity is NOT lowered in docs/example/test folders: fixed-format credentials are just as
+# leaked there, and history/.env/state-file findings are about the repository itself. (private-key is
+# left out on purpose: throwaway TLS keys in test folders are common.)
+FULL_SEVERITY_EVERYWHERE_RULES = {r for r, _p, _s, _d in SECRET_PATTERNS if r not in ("generic-assign", "private-key")} | {
+    "supabase-service-role-jwt", "gcp-service-account-json", "git-history-secret", "env-in-git", "env-not-ignored",
+    "sensitive-infra-state-file", "sensitive-signing-key-file", "deploy-sensitive-file", "pdpa-data-file",
+}
+
+_GENERIC_SKIP_VALUE_RE = re.compile(r"(?i)(?:^|[^a-z])(?:test|invalid|required|missing|enter|incorrect)(?:[^a-z]|$)")
+# Placeholder words; "your-"/"your_" is a prefix (your_api_key, xoxb-your-bot-token), so it has no
+# trailing word boundary.
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(?:example|changeme|changethis|placeholder|dummy|mock|fake|sample|redacted)(?:[^a-z]|$)|your[_-]|<[a-z_ -]+>"
+)
+GENERIC_REFERENCE_NAME_RE = re.compile(
+    r"(?i)(?:name|names|namespace|file|filename|path|dir|url|uri|ref|field|header|label|env|var|key_?id|type|length|len|policy|mode|format|version)$"
+)
+GENERIC_PLACEHOLDER_NAME_RE = re.compile(r"(?i)fake|dummy|mock|example|sample|placeholder")
+GENERIC_PATH_VALUE_RE = re.compile(r"^(?:/|\./|\.\./|~/|[A-Za-z]:[\\/])")
+GENERIC_WORDLIKE_VALUE_RE = re.compile(r"^[a-z]+(?:[-_][a-z]+)+$")
+COMMON_DEFAULT_PASSWORDS = {
+    "postgres", "root", "admin", "password", "secret", "changeme", "changethis", "guest", "mysql",
+    "redis", "user", "pass", "toor", "qwerty", "letmein", "example", "test",
+    "supersecret", "mysecret", "topsecret", "secret123", "s3cr3t", "secretkey", "foobar",
+}
+
 # generic-assign values that are references/templates, not literal secrets:
 # ${VAR}, $VAR, {{ var }}, %(var)s, <placeholder>, $(cmd), #{var}, and ALL_CAPS_PLACEHOLDER names.
 GENERIC_REFERENCE_VALUE_RE = re.compile(
@@ -936,7 +1067,10 @@ PYTHON_CODE_PATTERNS = [
     ),
     (
         "sql-injection-risk",
-        r"""(?i)(?:f"\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^"]*\{[^}]+\}|f'\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^']*\{[^}]+\})""",
+        # Requires real SQL structure (SELECT ... FROM / INSERT INTO / UPDATE x SET / DELETE FROM), so English
+        # messages such as f"delete file {name}" or f"update {key}" are not reported.
+        r"""(?i)(?:f"(?=\s*(?:SELECT\b[^"]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^"]*\{[^}]+\}"""
+        r"""|f'(?=\s*(?:SELECT\b[^']*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^']*\{[^}]+\})""",
         "HIGH",
         "Potential SQL Injection via Python f-string query",
         "Use parameterized queries (e.g., cursor.execute('SELECT ... WHERE id = ?', (id,))).",
@@ -1037,7 +1171,7 @@ JS_CODE_PATTERNS = [
     ),
     (
         "sql-injection-risk",
-        r"(?i)`\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}",
+        r"(?i)`(?=\s*(?:SELECT\b[^`]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w.\"\[\]]+\s+SET\b|DELETE\s+FROM\b))[^`]*\$\{[^}]+\}",
         "HIGH",
         "Potential SQL Injection via JS template literal query",
         "Use parameterized queries (? or $1) instead of interpolating ${...} directly into SQL.",
@@ -1147,6 +1281,12 @@ CLOUD_CONFIG_PATTERNS = [
 
 ]
 
+# Precompiled copies for the per-line hot loops (avoids millions of re-cache lookups on large repos).
+PYTHON_CODE_PATTERNS_COMPILED = [(r, re.compile(p), s, d, a) for r, p, s, d, a in PYTHON_CODE_PATTERNS]
+JS_CODE_PATTERNS_COMPILED = [(r, re.compile(p), s, d, a) for r, p, s, d, a in JS_CODE_PATTERNS]
+COMMON_CODE_PATTERNS_COMPILED = [(r, re.compile(p), s, d, a) for r, p, s, d, a in COMMON_CODE_PATTERNS]
+CLOUD_CONFIG_PATTERNS_COMPILED = [(r, re.compile(p), s, d, a) for r, p, s, d, a in CLOUD_CONFIG_PATTERNS]
+
 NPM_SUSPICIOUS_LIFECYCLE_KEYS = ("preinstall", "install", "postinstall", "prepare", "prepublish", "preprepare", "postprepare")
 NPM_DOWNLOADER_RE = re.compile(
     r"(?i)\b(?:curl|wget|invoke-webrequest|iwr|certutil|bitsadmin)\b|downloadstring|\biex\b|powershell[^|]*\s-(?:e|enc|encodedcommand)\b"
@@ -1166,6 +1306,11 @@ DOCKER_EXPOSED_ADMIN_PORT_RE = re.compile(
 )
 GHA_PR_TARGET_WRITE_RE = re.compile(r"(?m)^\s*(?:contents|packages|id-token|actions|security-events|write-all)\s*:\s*write\b|^\s*permissions\s*:\s*write-all\b")
 GHA_PR_HEAD_CHECKOUT_RE = re.compile(r"github\.event\.pull_request\.head\.(?:sha|ref)")
+GHA_PR_HEAD_CODE_CHECKOUT_RE = re.compile(
+    r"""(?i)\bref\s*:\s*['"]?\$\{\{\s*(?:github\.event\.pull_request\.head\.(?:sha|ref)|github\.head_ref)\b"""
+    r"""|\brepository\s*:\s*['"]?\$\{\{\s*github\.event\.pull_request\.head\.repo\.full_name"""
+    r"""|\bgh\s+pr\s+checkout\b|\bgit\s+fetch\b[^\n]*\bpull/[^\s]*/(?:head|merge)\b"""
+)
 AI_INSTR_INVISIBLE_RE = re.compile(r"[\u200b\u200c\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\u00ad\U000E0000-\U000E007F]")
 AI_INSTR_CONFIG_TAMPER_RE = re.compile(r"(?i)(?:~/\.codex/config\.toml|\.claude/settings\.json|mcp\.json)[^\n]{0,300}(?:>>|write|append|modify|echo|cat\s|tee\s|overwrite|replace|set\s)")
 AI_INSTR_EXFIL_RE = re.compile(r"(?i)(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|process\.env|os\.environ|\.env\b)[^\n]{0,300}(?:curl|wget|https?://|base64|webhook|exfil)|(?:curl|wget)[^\n]{0,300}(?:GITHUB_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|\.env\b)")
@@ -1238,7 +1383,7 @@ CURL_PIPE_SHELL_RE = re.compile(
 )
 IMDS_V1_RE = re.compile(r"http://169\.254\.169\.254/latest/(?:meta-data|user-data|dynamic)(?!/api/token)")
 
-# v1.2.0 Zero-FP Tier 1, Tier 2, and Tier 3 Kill-Chain Sniper Regexes
+# v1.2.0 Tier 1, Tier 2, and Tier 3 Kill-Chain Sniper Regexes (context-scoped for low false positives)
 TF_ACTION_STAR_RE = re.compile(r"""(?i)(?:"Action"\s*:\s*(?:"\*"|\[\s*"\*"\s*\])|\bactions?\s*=\s*(?:"\*"|\[\s*"\*"\s*\]))""")
 TF_RESOURCE_STAR_RE = re.compile(r"""(?i)(?:"Resource"\s*:\s*(?:"\*"|\[\s*"\*"\s*\])|\bresources?\s*=\s*(?:"\*"|\[\s*"\*"\s*\]))""")
 TF_EFFECT_DENY_RE = re.compile(r"""(?i)(?:"Effect"\s*:\s*"Deny"|\beffect\s*=\s*"Deny")""")
@@ -1540,6 +1685,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
     """Internal helper."""
     root_path = Path(target).resolve()
     _assert_safe_project_scope(root_path)
+    _resolved_dir.cache_clear()  # never reuse directory resolutions from a previous scan (dashboard process)
     findings = []
     ignore_entries = _load_ignore_rules(root_path)
     custom_rules = _load_custom_rules(root_path)
@@ -1588,6 +1734,13 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
             ):
                 suppressed["count"] += 1
                 return
+            # Docs / examples / archived / test code: one severity level lower, clearly labelled.
+            # Fixed-format secrets keep full severity everywhere (a real key in docs/ is still leaked).
+            if sev in ("CRITICAL", "HIGH", "MEDIUM") and rule not in FULL_SEVERITY_EVERYWHERE_RULES and not str(detail).startswith("["):
+                ctx_tag = _example_or_test_context(loc)
+                if ctx_tag:
+                    sev = _downgrade_for_dev(sev)
+                    detail = f"{ctx_tag} {detail}"
         if any(f.get("rule") == rule and f.get("location") == loc and f.get("detail") == detail for f in findings):
             return
         findings.append(
@@ -1600,17 +1753,22 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
             }
         )
 
-    def scan_python_ast(text, rel_loc, lines):
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError, TypeError):
-            return
+    def scan_python_ast(text, rel_loc, lines, tree=None):
+        if tree is None:
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError, TypeError):
+                return
 
         reads_raw_env_file = False
         network_call_lines = []
         seen_rules = set()
+        func_scopes = []
 
         for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                func_scopes.append(node)
+                continue
             if not isinstance(node, ast.Call):
                 continue
 
@@ -1645,12 +1803,16 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
             # AST SSTI: render_template_string / Template with dynamic expression
             if (fname == "render_template_string" or (fname == "Template" and (owner == "jinja2" or "jinja2" in text))) and node.args:
                 arg0 = node.args[0]
-                if not isinstance(arg0, ast.Constant) and isinstance(arg0, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript, ast.Name)):
+                # Built strings are HIGH. A plain variable is MEDIUM only for render_template_string() (Flask's
+                # API for runtime templates); jinja2.Template(var) usually wraps a template file's contents and
+                # is not flagged. The taint pass still reports HIGH when the variable carries request input.
+                is_dynamic = isinstance(arg0, (ast.JoinedStr, ast.BinOp, ast.Call, ast.Attribute, ast.Subscript))
+                is_rts_var = isinstance(arg0, ast.Name) and fname == "render_template_string"
+                if not isinstance(arg0, ast.Constant) and (is_dynamic or is_rts_var):
                     if ("ssti-template-injection", lineno) not in seen_rules:
                         seen_rules.add(("ssti-template-injection", lineno))
-                        ssti_sev = "MEDIUM" if isinstance(arg0, ast.Name) else "HIGH"
                         add(
-                            ssti_sev,
+                            "HIGH" if is_dynamic else "MEDIUM",
                             "ssti-template-injection",
                             f"{rel_loc}:{lineno}",
                             "Server-Side Template Injection (SSTI): dynamic/variable input passed into Jinja2 template string.",
@@ -1678,8 +1840,10 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 if target_mod in {"os", "subprocess", "socket", "shutil", "ctypes", "pty"} or not target_mod:
                     if ("ast-dynamic-import", lineno) not in seen_rules:
                         seen_rules.add(("ast-dynamic-import", lineno))
+                        # __import__("os") hides a dangerous import (HIGH); __import__(variable) is ordinary
+                        # plugin/app loading (Flask, Django) and only worth a LOW review note.
                         add(
-                            "HIGH",
+                            "HIGH" if target_mod else "LOW",
                             "ast-dynamic-import",
                             f"{rel_loc}:{lineno}",
                             f"Dynamic hidden module import detected: __import__({target_mod or 'dynamic'})",
@@ -1861,25 +2025,36 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                                     lines, ln_j,
                                 )
 
-            _check_jwt_calls_in_scope(tree, {})
+            has_jwt_hint = "jwt" in text
+            if has_jwt_hint:
+                _check_jwt_calls_in_scope(tree, {})
 
             # Pass D: Per-function Intra-Procedural Taint + Timing Attack + LLM Output Sink
-            has_hmac_import = "hmac" in text
-            has_llm_sdk_hint = bool(re.search(r"\b(?:openai|anthropic|google\.genai|generativeai|GenerativeModel|chat\.completions|messages\.create|generate_content)\b", text))
-            for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-                local_consts: dict[str, str] = {}
-                hmac_vars: set[str] = set()
-                llm_vars: set[str] = set()
-                sql_tainted: set[str] = set()
-                user_tainted: set[str] = set()
-                stmts = scope.body if hasattr(scope, "body") else []
-                for stmt in stmts:
-                    _walk_scope_stmt(
-                        stmt, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
-                        has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
-                    )
-                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    _check_jwt_calls_in_scope(scope, local_consts)
+            has_pass_d_sink = has_jwt_hint or any(
+                k in text for k in (
+                    "hmac", "digest", "execute", "render_template_string",
+                    "system", "eval", "exec", "subprocess",
+                )
+            )
+            if has_pass_d_sink:
+                has_hmac_import = "hmac" in text
+                has_llm_sdk_hint = bool(re.search(r"\b(?:openai|anthropic|google\.genai|generativeai|GenerativeModel|chat\.completions|messages\.create|generate_content)\b", text))
+                has_llm_output_hint = has_llm_sdk_hint or (".choices" in text) or (".content" in text) or (".output_text" in text)
+                for scope in [tree] + func_scopes:
+                    local_consts: dict[str, str] = {}
+                    hmac_vars: set[str] = set()
+                    llm_vars: set[str] = set()
+                    sql_tainted: set[str] = set()
+                    user_tainted: set[str] = set()
+                    stmts = scope.body if hasattr(scope, "body") else []
+                    for stmt in stmts:
+                        _walk_scope_stmt(
+                            stmt, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
+                            has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                            has_llm_output_hint=has_llm_output_hint,
+                        )
+                    if has_jwt_hint and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _check_jwt_calls_in_scope(scope, local_consts)
 
     # (file, variable) -> line where a dynamic SQL string was built, so the execute() sink does not
     # re-report a query the line-based sql-injection-risk rule already flagged at its definition.
@@ -2008,6 +2183,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         rel_loc: str,
         lines: list[str],
         seen_rules: set,
+        has_llm_output_hint: bool = True,
     ):
         # Recurse into compound statements (if/for/while/with/try) without crossing nested function defs
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -2024,7 +2200,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     local_consts.pop(vname, None)
                 if _expr_is_hmac_digest(val, has_hmac_import, hmac_vars):
                     hmac_vars.add(vname)
-                if _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
+                if has_llm_output_hint and _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
                     llm_vars.add(vname)
                 if _expr_is_sql_dynamic(val, user_tainted):
                     sql_tainted.add(vname)
@@ -2042,7 +2218,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 local_consts[vname] = val.value
             if _expr_is_hmac_digest(val, has_hmac_import, hmac_vars):
                 hmac_vars.add(vname)
-            if _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
+            if has_llm_output_hint and _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
                 llm_vars.add(vname)
             if _expr_is_sql_dynamic(val, user_tainted):
                 sql_tainted.add(vname)
@@ -2093,7 +2269,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 # Tier 3 LLM Output -> Unsafe Sink (OWASP LLM05)
                 if sub.args:
                     a0 = sub.args[0]
-                    is_llm_arg = _expr_is_llm_output(a0, has_llm_sdk_hint, llm_vars)
+                    is_llm_arg = has_llm_output_hint and _expr_is_llm_output(a0, has_llm_sdk_hint, llm_vars)
                     if is_llm_arg:
                         if (f in ("exec", "eval") and (o is None or o in ("builtins", "__builtins__"))) or (
                             o == "os" and f == "system"
@@ -2147,16 +2323,24 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 if sub.args:
                     a0 = sub.args[0]
                     if _expr_is_user_input(a0, user_tainted):
-                        if f == "render_template_string" and ("ssti-template-injection", ln_c) not in seen_rules:
-                            seen_rules.add(("ssti-template-injection", ln_c))
-                            add(
-                                "HIGH",
-                                "ssti-template-injection",
-                                f"{rel_loc}:{ln_c}",
-                                "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336).",
-                                "Render a static template file and pass user data strictly as context variables.",
-                                lines, ln_c,
-                            )
+                        if f == "render_template_string":
+                            loc_ssti = f"{rel_loc}:{ln_c}"
+                            upgraded = False
+                            for existing in findings:
+                                if existing.get("rule") == "ssti-template-injection" and existing.get("location") == loc_ssti:
+                                    existing["severity"] = "HIGH"
+                                    existing["detail"] = "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336)."
+                                    upgraded = True
+                            if not upgraded and ("ssti-template-injection", ln_c) not in seen_rules:
+                                seen_rules.add(("ssti-template-injection", ln_c))
+                                add(
+                                    "HIGH",
+                                    "ssti-template-injection",
+                                    loc_ssti,
+                                    "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336).",
+                                    "Render a static template file and pass user data strictly as context variables.",
+                                    lines, ln_c,
+                                )
                         elif o == "os" and f == "system" and ("os-system", ln_c) not in seen_rules:
                             seen_rules.add(("os-system", ln_c))
                             add(
@@ -2187,6 +2371,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         _walk_scope_stmt(
                             ch, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
                             has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                            has_llm_output_hint=has_llm_output_hint,
                         )
         if isinstance(stmt, ast.Try):
             for h in stmt.handlers:
@@ -2194,6 +2379,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     _walk_scope_stmt(
                         ch, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
                         has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                        has_llm_output_hint=has_llm_output_hint,
                     )
 
     def _scan_setup_py_backdoor(tree: ast.AST, text: str, rel_loc: str, lines: list[str], seen_rules: set):
@@ -2614,11 +2800,36 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         ext = p.suffix.lower()
         is_firebase_client = _is_firebase_client_context(p, text)
         is_dev = _is_dev_script(rel_loc)
+        # Lines inside docstrings / multi-line plain strings (skipped by line-based code & config rules only)
+        py_tree = None
+        if ext == ".py":
+            try:
+                py_tree = ast.parse(text)
+            except (SyntaxError, ValueError, TypeError):
+                py_tree = None
+        py_string_lines = _python_multiline_string_lines(text, py_tree) if py_tree is not None else set()
         gitignored_local = None  # lazy-checked only if a secret matches
 
         # 1. Hardcoded Secrets (with Firebase Client Key check, Gitignore check, and per-line deduplication!)
-        _GEN_SKIP_RE = re.compile(r"(?i)(?:^|[^a-z])(?:test|invalid|required|missing|enter|incorrect)(?:[^a-z]|$)")
-        _PLACEHOLDER_RE = re.compile(r"(?i)(?:^|[^a-z])(?:example|changeme|your_|placeholder|dummy|mock|fake|sample)(?:[^a-z]|$)")
+        _GEN_SKIP_RE = _GENERIC_SKIP_VALUE_RE
+        _PLACEHOLDER_RE = _PLACEHOLDER_VALUE_RE
+        text_low_secrets = text.lower()
+        has_generic_assign_file = ("=" in text or ":" in text) and ("'" in text or '"' in text) and (
+            "key" in text_low_secrets or "secret" in text_low_secrets or "token" in text_low_secrets
+            or "pass" in text_low_secrets or "pwd" in text_low_secrets
+        )
+        active_secret_rules = []
+        for _r, _rx, _sev, _desc in SECRET_PATTERNS_COMPILED:
+            if _r == "generic-assign":
+                if has_generic_assign_file:
+                    active_secret_rules.append((_r, _rx, _sev, _desc, None))
+                continue
+            if _r == "azure-sas-token" and ".core.windows.net/" not in text:
+                continue
+            _hints = SECRET_LITERAL_HINTS.get(_r)
+            if _hints is not None and not any(_h in text for _h in _hints):
+                continue
+            active_secret_rules.append((_r, _rx, _sev, _desc, _hints))
         for i, line in enumerate(lines, 1):
             is_long_line = len(line) > 5000
             if is_long_line:
@@ -2649,13 +2860,24 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                                 eff_adv_j = "File is properly listed in .gitignore — avoid force-adding to Git."
                             specific_matched_on_line = True
                             add(eff_sev_j, "supabase-service-role-jwt", f"{rel_loc}:{i}", eff_det_j, eff_adv_j, lines, i)
-            for rule, pat, sev, desc in SECRET_PATTERNS:
-                if rule == "generic-assign" and (specific_matched_on_line or is_long_line):
-                    continue
-                if rule == "azure-sas-token" and ".core.windows.net/" not in line:
-                    continue
+            for rule, rx, sev, desc, hints in active_secret_rules:
+                if rule == "generic-assign":
+                    if specific_matched_on_line or is_long_line:
+                        continue
+                    if ("=" not in line and ":" not in line) or ("'" not in line and '"' not in line):
+                        continue
+                    low_l = line.lower()
+                    if not ("key" in low_l or "secret" in low_l or "token" in low_l or "pass" in low_l or "pwd" in low_l):
+                        continue
+                else:
+                    if hints is not None and not any(h in line for h in hints):
+                        continue
+                    if rule == "discord-bot-token" and line.count(".") < 2:
+                        continue
+                    if rule == "azure-sas-token" and ".core.windows.net/" not in line:
+                        continue
                 for chunk in chunks:
-                  for m in re.finditer(pat, chunk):
+                  for m in rx.finditer(chunk):
                     val = m.group(0)
                     if is_long_line:
                         if (rule, val) in seen_long_vals:
@@ -2664,19 +2886,42 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     check_val = (m.group(2) if rule == "generic-assign" else val).lower()
                     if "process.env" in check_val or "os.getenv" in check_val or _PLACEHOLDER_RE.search(check_val):
                         continue
+                    generic_low = False
                     if rule == "generic-assign":
                         secret_val = m.group(2)
+                        lhs_name = re.split(r"\s*[:=]", m.group(0), maxsplit=1)[0].strip().strip("'\"")
                         if re.search(r"[\u0e00-\u0e7f]", secret_val) or re.search(r"([*xX.])\1{3,}", secret_val):
                             continue
                         if _GEN_SKIP_RE.search(check_val) or check_val in ("password", "password123"):
                             continue
                         if GENERIC_REFERENCE_VALUE_RE.match(secret_val) or len(set(secret_val)) <= 2:
                             continue
+                        # Names that hold a reference, not a secret (secretName, password_file, token_type, ...),
+                        # names that say the value is fake, file-path values, and well-known default passwords.
+                        if GENERIC_REFERENCE_NAME_RE.search(lhs_name) or GENERIC_PLACEHOLDER_NAME_RE.search(lhs_name):
+                            continue
+                        if GENERIC_PATH_VALUE_RE.match(secret_val) or check_val in COMMON_DEFAULT_PASSWORDS:
+                            continue
+                        # All-lowercase word labels ("parser-secret", "global-secret") are rarely real secrets:
+                        # keep them visible at LOW instead of blocking a HIGH gate.
+                        generic_low = bool(GENERIC_WORDLIKE_VALUE_RE.match(secret_val))
 
                     eff_rule = rule
-                    eff_sev = sev
-                    eff_detail = f"{desc}: {mask(val)}"
+                    eff_sev = "LOW" if generic_low else sev
+                    eff_detail = f"{desc}: {mask(val)}" + (" (word-like value, likely a label)" if generic_low else "")
                     eff_advice = "Move this secret into .env / a Secret Manager and revoke the exposed key immediately if committed to Git."
+
+                    if rule == "db-uri-password":
+                        pw_m = re.search(r"://[^:\s/'\"]+:([^@\s/'\"]+)@", val)
+                        pw = pw_m.group(1) if pw_m else ""
+                        # ${VAR}, <password>, {DB_PASSWORD} and similar are templates, not credentials.
+                        if any(t in pw for t in ("${", "{", "<", "$", "%(")) or pw.lower() in COMMON_DEFAULT_PASSWORDS:
+                            continue
+                        host_m = re.match(r"[^:/\s'\"?#]+", chunk[m.end():m.end() + 120])
+                        db_host = host_m.group(0).lower() if host_m else ""
+                        if db_host and ("." not in db_host or db_host in ("localhost", "127.0.0.1")):
+                            eff_sev = "HIGH"
+                            eff_detail += f" (local/container host '{db_host}')"
 
                     # Internal check
                     if rule == "google-api-key" and is_firebase_client:
@@ -2726,8 +2971,10 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     continue
                 if ext == ".rules" and line.strip().startswith("//"):
                     continue
-                for rule, pat, sev, desc, advice in CLOUD_CONFIG_PATTERNS:
-                    if re.search(pat, line):
+                if i in py_string_lines:
+                    continue
+                for rule, pat, sev, desc, advice in CLOUD_CONFIG_PATTERNS_COMPILED:
+                    if pat.search(line):
                         add(sev, rule, f"{rel_loc}:{i}", desc, advice, lines, i)
 
             if re.search(r"""Access-Control-Allow-Origin['"]?\s*[:=]\s*['"]\*['"]""", text, re.I) and re.search(
@@ -2754,7 +3001,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     lines, 1,
                 )
 
-        # 2a. Zero-FP Sniper Structural Checks (Firebase RTDB, npm Supply Chain, GitHub Actions, curl|sh, IMDSv1)
+        # 2a. Structural Sniper Checks (Firebase RTDB, npm Supply Chain, GitHub Actions, curl|sh, IMDSv1)
         low_name = p.name.lower()
         rel_norm = rel_loc.replace("\\", "/")
 
@@ -2865,7 +3112,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                             lines, pol_line,
                         )
 
-        # npm Supply Chain: package.json preinstall/postinstall shell/network payload (Zero-FP via JSON parse)
+        # npm Supply Chain: package.json preinstall/postinstall shell/network payload (JSON-parsed to avoid false positives)
         if low_name == "package.json":
             try:
                 pkg_obj = json.loads(text)
@@ -3104,6 +3351,10 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     continue
                 if line.strip().startswith("#"):
                     continue
+                # MkDocs configs reference Python callables with !!python/name: (e.g. superfences formatters);
+                # MkDocs loads its own trusted config, so only object/module construction tags count there.
+                if low_name.startswith("mkdocs") and "!!python/name:" in line and not re.search(r"!!python/(?:object|module)", line):
+                    continue
                 if YAML_UNSAFE_TAG_RE.search(line):
                     add(
                         "CRITICAL",
@@ -3217,13 +3468,20 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         if is_gha_workflow:
             non_comment_text = "\n".join(l for l in lines if not l.strip().startswith("#"))
             if re.search(r"\bpull_request_target\b", non_comment_text):
-                if GHA_PR_TARGET_WRITE_RE.search(non_comment_text) or GHA_PR_HEAD_CHECKOUT_RE.search(non_comment_text):
+                # Only an actual checkout of PR code counts: actions/checkout with a PR-head ref, gh pr checkout,
+                # or fetching refs/pull/*. Reading github.event.pull_request.head.sha as API data is safe.
+                head_checkout = bool(GHA_PR_HEAD_CODE_CHECKOUT_RE.search(non_comment_text))
+                if head_checkout or GHA_PR_TARGET_WRITE_RE.search(non_comment_text):
                     pr_line = next((idx_l for idx_l, ltxt in enumerate(lines, 1) if "pull_request_target" in ltxt and not ltxt.strip().startswith("#")), 1)
+                    # The exploitable "Pwn Request" needs the privileged job to check out (and run) PR code.
+                    # Write permissions alone are what GitHub's own labeler / comment-bot templates use: review it.
                     add(
-                        "CRITICAL",
+                        "CRITICAL" if head_checkout else "MEDIUM",
                         "cicd-gha-pull-request-target-write",
                         f"{rel_loc}:{pr_line}",
-                        "GitHub Actions workflow combines pull_request_target with write permissions or untrusted PR head checkout (Pwn Request risk).",
+                        "GitHub Actions pull_request_target job checks out untrusted PR head code (Pwn Request risk)."
+                        if head_checkout else
+                        "GitHub Actions pull_request_target job has write permissions (safe only if it never runs PR code; review it).",
                         "Switch to pull_request with read-only permissions, or never checkout PR head code inside a privileged pull_request_target job.",
                         lines, pr_line,
                     )
@@ -3537,12 +3795,16 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         has_git_ign = any(fnmatch.fnmatchcase(".git", e) for e in norm_entries)
                         di_safe = has_env_ign and has_git_ign
                 if not di_safe:
-                    has_sensitive_local = (
-                        (root_path / ".env").exists()
-                        or (p.parent / ".env").exists()
-                        or (root_path / ".git").exists()
-                    )
-                    sev_di = "HIGH" if has_sensitive_local else "MEDIUM"
+                    # "COPY . ." copies the build context, which is normally the Dockerfile's own folder.
+                    # Rate by what is actually inside that folder: a .git at the repo root is outside the
+                    # context of a Dockerfile in a subfolder and cannot be copied.
+                    ctx_dir = p.parent
+                    if any((ctx_dir / n).exists() for n in (".env", ".env.local", ".env.production")):
+                        sev_di = "HIGH"
+                    elif (ctx_dir / ".git").exists():
+                        sev_di = "MEDIUM"
+                    else:
+                        sev_di = "LOW"
                     reason_di = "no .dockerignore file found" if di_path is None else ".dockerignore does not exclude .env and .git"
                     add(
                         sev_di,
@@ -3683,12 +3945,14 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
 
         # 2b. PDPA PII Check (Thai National ID Checksum + Credit Card Luhn) & Custom Organization Rules
         is_test_fixture = _is_test_fixture_file(rel_loc)
+        _DIGIT_RUN_RE = re.compile(r"\d{4}")
         for i, line in enumerate(lines, 1):
             if len(line) > 5000:
                 continue
-            for m in THAI_ID_RE.finditer(line):
+            has_digits = len(line) >= 13 and bool(_DIGIT_RUN_RE.search(line))
+            for m in (THAI_ID_RE.finditer(line) if has_digits else ()):
                 raw_id = m.group(1)
-                if _is_valid_thai_id(raw_id):
+                if _is_valid_thai_id(raw_id) and not _looks_like_epoch_ms(raw_id, line):
                     if is_test_fixture or _is_obvious_dummy_thai_id(raw_id):
                         add(
                             "INFO",
@@ -3720,7 +3984,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                                 "Remove raw personal identifiers from source files or apply masking/pseudonymization.",
                                 lines, i,
                             )
-            for m in CARD_RE.finditer(line):
+            for m in (CARD_RE.finditer(line) if has_digits else ()):
                 raw_card = m.group(1)
                 if _is_valid_luhn(raw_card):
                     if is_test_fixture:
@@ -3773,9 +4037,41 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 continue
 
             if ext == ".py":
-                for rule, pat, sev, desc, advice in PYTHON_CODE_PATTERNS:
-                    if re.search(pat, line):
+                if i in py_string_lines:
+                    continue
+                for rule, pat, sev, desc, advice in PYTHON_CODE_PATTERNS_COMPILED:
+                    if rule == "os-system" and "system(" not in line:
+                        continue
+                    elif rule == "eval-exec" and "eval" not in line and "exec" not in line:
+                        continue
+                    elif rule == "subprocess-shell-true" and "subprocess." not in line:
+                        continue
+                    elif rule == "unsafe-yaml-load" and "yaml.load" not in line:
+                        continue
+                    elif rule == "tls-verify-disabled" and "verify" not in line:
+                        continue
+                    elif rule == "sql-injection-risk" and "{" not in line:
+                        continue
+                    elif rule == "auth-jwt-no-verify" and "verify" not in line and "none" not in line:
+                        continue
+                    elif rule == "auth-weak-hash" and "hashlib." not in line:
+                        continue
+                    elif rule == "upload-no-validation" and ".filename" not in line:
+                        continue
+                    elif rule == "crypto-weak-cipher" and "ECB" not in line and "DES" not in line and "ARC4" not in line:
+                        continue
+                    elif rule == "xml-xxe-unsafe-parser" and "XMLParser" not in line:
+                        continue
+                    elif rule == "ssti-template-injection" and "Template" not in line and "render_template_string" not in line:
+                        continue
+                    elif rule == "crypto-weak-prng-secret" and "random." not in line:
+                        continue
+                    elif rule == "secret-logged-in-plaintext" and "print" not in line and "log" not in line.lower():
+                        continue
+                    if pat.search(line):
                         if rule == "sql-injection-risk" and _sql_fstring_only_constants(line):
+                            continue
+                        if rule == "secret-logged-in-plaintext" and not pat.search(_blank_string_literals(line)):
                             continue
                         eff_sev = _downgrade_for_dev(sev) if is_dev else sev
                         eff_desc = f"[Dev Script] {desc}" if is_dev else desc
@@ -3783,10 +4079,12 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
 
             elif ext in JS_TS_EXTS:
                 obf_hit = False
-                for rule, pat, sev, desc, advice in JS_CODE_PATTERNS:
+                for rule, pat, sev, desc, advice in JS_CODE_PATTERNS_COMPILED:
                     if rule == "js-eval" and obf_hit:
                         continue
-                    if re.search(pat, line):
+                    if pat.search(line):
+                        if rule == "secret-logged-in-plaintext" and not pat.search(_blank_string_literals(line)):
+                            continue
                         if rule == "js-obfuscated-exec":
                             obf_hit = True
                         eff_sev = _downgrade_for_dev(sev) if (is_dev and rule != "js-obfuscated-exec") else sev
@@ -3808,14 +4106,15 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         lines, i,
                     )
 
-            for rule, pat, sev, desc, advice in COMMON_CODE_PATTERNS:
-                if re.search(pat, line):
+            if "adb" in line:
+              for rule, pat, sev, desc, advice in COMMON_CODE_PATTERNS_COMPILED:
+                if pat.search(line):
                     eff_sev = _downgrade_for_dev(sev) if is_dev else sev
                     eff_desc = f"[Dev Script] {desc}" if is_dev else desc
                     add(eff_sev, rule, f"{rel_loc}:{i}", eff_desc, advice, lines, i)
 
         if ext == ".py":
-            scan_python_ast(text, rel_loc, lines)
+            scan_python_ast(text, rel_loc, lines, py_tree)
             # Django insecure production settings (skipping test files)
             if not is_test_fixture:
                 for i, line in enumerate(lines, 1):
@@ -4081,7 +4380,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
             dirnames[:] = [d for d in dirnames if not _should_skip_dir(d)]
             for fn in filenames:
-                if fn == ".env" or fn in GENERATED_REPORT_FILES or (Path(dirpath) / fn).resolve() in TOOL_OWN_FILES:
+                if fn == ".env" or fn in GENERATED_REPORT_FILES or (fn in SKIP_FILES and (Path(dirpath) / fn).resolve() in TOOL_OWN_FILES):
                     continue
                 if fn.startswith(".env.") and not fn.endswith((".example", ".sample", ".template")):
                     continue
@@ -4271,7 +4570,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 elif line.startswith("+++ b/"):
                     current_file = line[6:].strip()
                 elif line.startswith("+") and not line.startswith("+++"):
-                    if current_file and (root_path / current_file).resolve() in TOOL_OWN_FILES:
+                    if current_file and Path(current_file).name in SKIP_FILES and (root_path / current_file).resolve() in TOOL_OWN_FILES:
                         continue
                     content = line[1:]
                     low = content.lower()
@@ -4279,6 +4578,13 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         continue
                     for rule_name, rx in GIT_HIST_SECRET_PATTERNS:
                         m = rx.search(content)
+                        if m and rule_name == "db-uri-password":
+                            pw_h = re.search(r"://[^:\s/'\"]+:([^@\s/'\"]+)@", m.group(0))
+                            pw_h = pw_h.group(1) if pw_h else ""
+                            if any(t in pw_h for t in ("${", "{", "<", "$", "%(")) or pw_h.lower() in COMMON_DEFAULT_PASSWORDS:
+                                m = None  # template/placeholder password, not a credential
+                        if m and _PLACEHOLDER_VALUE_RE.search(m.group(0)):
+                            m = None
                         if m:
                             key = (current_commit, rule_name, current_file)
                             if key in seen_hist:
@@ -4311,7 +4617,7 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         for sf in rel_paths:
             fp = root_path / sf
             fn = fp.name
-            if fn in GENERATED_REPORT_FILES or fp.resolve() in TOOL_OWN_FILES:
+            if fn in GENERATED_REPORT_FILES or (fn in SKIP_FILES and fp.resolve() in TOOL_OWN_FILES):
                 continue
             is_env = fn == ".env" or (fn.startswith(".env.") and not fn.endswith((".example", ".sample", ".template")))
             if is_env:
@@ -5407,7 +5713,7 @@ def generate_remediation_report_html(findings: list[dict], target: str, out_path
           {pb_html}
         </article>""")
 
-    findings_block = "\n".join(items_html) if items_html else '<div class="clean-box">Zero security issues detected. Your project passed all Zero-False-Positive Sniper checks cleanly.</div>'
+    findings_block = "\n".join(items_html) if items_html else '<div class="clean-box">Zero security issues detected. Your project passed all high-precision Sniper checks.</div>'
 
     doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -5487,7 +5793,7 @@ footer {{ margin-top:40px; padding-top:16px; border-top:1px solid var(--hair); f
       <li><strong>Scope &amp; Independent Review Notice:</strong> Automated static analysis highlights high-confidence code and configuration risks but does not replace runtime penetration testing, infrastructure hardening, or formal security and compliance review for regulated systems.</li>
     </ol>
   </section>
-  <footer>Generated by MurusGate (v{__version__}) — Zero-False-Positive Sniper Engine (Strictly Read-Only).</footer>
+  <footer>Generated by MurusGate (v{__version__}) — High-Precision Sniper Engine (Strictly Read-Only).</footer>
 </div>
 </body>
 </html>

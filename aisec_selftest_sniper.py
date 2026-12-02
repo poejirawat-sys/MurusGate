@@ -1136,9 +1136,162 @@ def run_suite() -> int:
         check("All REMEDIATION_PLAYBOOKS after snippets produce 0 non-INFO findings", len(pb_res) == 0, str(pb_res[:5]))
 
     run_v120_audit_regressions(check)
+    run_v121_realworld_regressions(check)
 
     print(f"\nSniper Suite Result: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
+
+
+def run_v121_realworld_regressions(check) -> None:
+    """v1.2.1: false-positive classes found by scanning 15 popular open-source repositories.
+
+    Each block pairs the benign real-world shape (must NOT be reported at the old severity) with the
+    genuinely risky shape (must still be reported). Payloads are assembled at runtime.
+    """
+    import textwrap
+    import time
+
+    def scan_files(files: dict, rules=None) -> list:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel, body in files.items():
+                fp = root / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            res = ai_sec_scan.scan_target(str(root), offline=True)
+        return [x for x in res if not rules or x["rule"] in rules]
+
+    def sev_of(res, rule):
+        return sorted({x["severity"] for x in res if x["rule"] == rule})
+
+    # SQL: English messages that start with delete/update are not SQL
+    sq = ["sql-injection-risk"]
+    eng = "def f(u, key, sid):\n    log(f\"delete file {u.file_id} ({u.name})\")\n    print(f\"update     {key} -> {sid}\")\n"
+    real = "def f(cur, username):\n    q = f\"SELECT * FROM users WHERE username = '{username}'\"\n    cur.execute(q)\n"
+    check("V121-SQL f\"delete file {x}\" / f\"update {k}\" English text is not SQL injection", not scan_files({"a.py": eng}, sq))
+    check("V121-SQL real f-string SELECT ... FROM with user value is still HIGH", sev_of(scan_files({"b.py": real}, sq), "sql-injection-risk") == ["HIGH"])
+
+    # Thai national ID: digits inside hex hashes and ms timestamps are not IDs; a real ID still is
+    th = ["pdpa-thai-national-id"]
+    hexline = '{"original_uuid": "28bc35399cf4cb6c66ebbab6e965034ec7f505aa522f87ff8662409309224dc8"}\n'
+    ts_line = '{"idx": 0, "when": 1791069818200, "tag": "0000_init"}\n'
+    real_id = "def _thai_id():\n    d = [3, 1, 0, 1, 4, 0, 2, 5, 8, 9, 4, 7]\n    s = sum(v * (13 - i) for i, v in enumerate(d))\n    return ''.join(map(str, d)) + str((11 - s % 11) % 10)\n"
+    ns = {}
+    exec(real_id, ns)  # build a checksum-valid ID at runtime (never stored literally in this file)
+    valid_id = ns["_thai_id"]()
+    check("V121-PII digits inside a hex hash are not a Thai ID", not scan_files({"data/chunks.json": hexline}, th))
+    check("V121-PII 13-digit ms timestamp next to a time key is not a Thai ID", not scan_files({"meta/_journal.json": ts_line}, th))
+    check("V121-PII a checksum-valid Thai ID in customer data is still reported",
+          sev_of(scan_files({"export.json": '{"citizen_id": "' + valid_id + '"}\n'}, th), "pdpa-thai-national-id") == ["HIGH"])
+
+    # generic-assign: reference names, fake names, file paths, default passwords, word-like labels
+    ga = ["generic-assign"]
+    refs = textwrap.dedent("""\
+        secretName: "heketi-secret"
+        adminSecretNamespace: "kube-system"
+        conn = DBManager(password_file='/run/secrets/db-password')
+        fake_secret_token = "coneofsilence"
+        PGPASSWORD="postgres" createdb app
+        token_type = "bearer-token-v2"
+        """)
+    check("V121-GA reference names / fake names / paths / default passwords are skipped", not scan_files({"cfg.py": refs}, ga),
+          str(scan_files({"cfg.py": refs}, ga)))
+    check("V121-GA word-like label 'parser-secret' is LOW (visible, non-blocking)",
+          sev_of(scan_files({"app.ts": "const parserSecret = 'parser-secret';\n"}, ga), "generic-assign") == ["LOW"])
+    check("V121-GA real-looking literal still HIGH",
+          sev_of(scan_files({"settings.py": 'AKISMET_API_KEY = "c892e4962244"\n'}, ga), "generic-assign") == ["HIGH"])
+
+    # Placeholders: your-/your_ prefixes and <placeholder> are never secrets
+    st = ["slack-token"]
+    check("V121-PH xoxb-your-bot-token placeholder is not a Slack token", not scan_files({"README.txt": "SLACK_BOT_TOKEN=xox" + "b-your-bot-token\n"}, st))
+
+    # DB URI: template passwords skipped; container-local host is HIGH, public host CRITICAL
+    db = ["db-uri-password"]
+    templ = 'A = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:5432/app"\nB = "mongodb+srv://<user>:<password>@<cluster>/"\nC = "postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/app"\n'
+    check("V121-DB templated passwords (${VAR}, {VAR}, <password>) are skipped", not scan_files({"cfg.py": templ}, db))
+    check("V121-DB literal password on a container host is HIGH",
+          sev_of(scan_files({"compose.yml": "DATABASE_URL: mysql" + "://root:whalehello@db:3306/mysql\n"}, db), "db-uri-password") == ["HIGH"])
+    check("V121-DB literal password on a public host stays CRITICAL",
+          sev_of(scan_files({"app.py": 'U = "postgres' + '://admin:Xk9pQ2vLm@prod.db.example.com/app"\n'}, db), "db-uri-password") == ["CRITICAL"])
+
+    # MkDocs !!python/name: is standard config; !!python/object still dangerous
+    yr = ["yaml-unsafe-custom-tag"]
+    check("V121-YAML mkdocs.yml !!python/name: formatter is not flagged",
+          not scan_files({"docs/mkdocs.yml": "markdown_extensions:\n  - pymdownx.superfences:\n      custom_fences:\n        - format: !!python/name:pymdownx.superfences.fence_code_format ''\n"}, yr))
+    check("V121-YAML !!python/object in a normal YAML file is still CRITICAL",
+          sev_of(scan_files({"cfg.yml": "x: !!python/object/apply:os.system ['id']\n"}, yr), "yaml-unsafe-custom-tag") == ["CRITICAL"])
+
+    # __import__(variable) is plugin loading (LOW); __import__("os") stays HIGH
+    di = ["ast-dynamic-import"]
+    check("V121-IMP __import__(module_name) is LOW", sev_of(scan_files({"cli.py": "def load(module_name):\n    __import__(module_name)\n"}, di), "ast-dynamic-import") == ["LOW"])
+    check("V121-IMP __import__('os') is still HIGH", sev_of(scan_files({"x.py": "m = __import__('os')\n"}, di), "ast-dynamic-import") == ["HIGH"])
+
+    # SSTI: jinja2.Template(var) from a template file is not flagged; request input is HIGH
+    ss = ["ssti-template-injection"]
+    tfile = "from jinja2 import Template\n\ndef render(template_str, ctx):\n    template = Template(template_str)\n    return template.render(**ctx)\n"
+    tuser = "from flask import request, render_template_string\n\ndef v():\n    tpl = request.args['t']\n    return render_template_string(tpl)\n"
+    check("V121-SSTI jinja2.Template(template_str) is not flagged", not scan_files({"utils.py": tfile}, ss))
+    check("V121-SSTI request input into render_template_string is HIGH", "HIGH" in sev_of(scan_files({"views.py": tuser}, ss), "ssti-template-injection"))
+
+    # Docstrings: config examples inside docstrings are not configuration
+    dc = ["config-debug-true"]
+    doc = 'class Config:\n    """Example::\n\n        DEBUG = True\n        SECRET_KEY = "x"\n    """\n'
+    check("V121-DOC DEBUG = True inside a docstring is not flagged", not scan_files({"config.py": doc}, dc))
+    check("V121-DOC real DEBUG = True is still flagged", bool(scan_files({"settings.py": "DEBUG = True\n"}, dc)))
+
+    # Logging: instructions mentioning a variable name vs printing a secret value
+    lg = ["secret-logged-in-plaintext"]
+    check("V121-LOG print('ANTHROPIC_API_KEY=your-key') instructions are not a leak",
+          not scan_files({"bot.py": 'print("       ANTHROPIC_API_KEY=your-anthropic-key")\n'}, lg))
+    check("V121-LOG print(f'token: {auth_token}') is still HIGH",
+          sev_of(scan_files({"app.py": 'auth_token = get()\nprint(f"token:   {auth_token}")\n'}, lg), "secret-logged-in-plaintext") == ["HIGH"])
+
+    # Docker: severity follows what is inside the Dockerfile's own build context
+    dk = ["docker-copy-missing-dockerignore"]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        subprocess.run(["git", "init", "-q"], cwd=root, capture_output=True)
+        (root / "svc").mkdir()
+        (root / "svc" / "Dockerfile").write_text("FROM python:3.12\nCOPY . .\n", encoding="utf-8")
+        (root / "api").mkdir()
+        (root / "api" / "Dockerfile").write_text("FROM python:3.12\nCOPY . .\n", encoding="utf-8")
+        (root / "api" / ".env").write_text("X=1\n", encoding="utf-8")
+        res = [x for x in ai_sec_scan.scan_target(str(root), offline=True) if x["rule"] in dk]
+        by_dir = {x["location"].replace("\\", "/").split("/")[0]: x["severity"] for x in res}
+        check("V121-DOCKER subfolder context without .env/.git is LOW (repo-root .git is outside the context)", by_dir.get("svc") == "LOW", str(by_dir))
+        check("V121-DOCKER context containing .env is still HIGH", by_dir.get("api") == "HIGH", str(by_dir))
+
+    # GitHub Actions: pull_request_target reading head.sha as API data vs checking out PR code
+    pr = ["cicd-gha-pull-request-target-write"]
+    api_only = ("on:\n  pull_request_target:\npermissions:\n  contents: write\njobs:\n  g:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: gh api repos/x/y/commits/${{ github.event.pull_request.head.sha }}/check-runs\n")
+    checkout = ("on:\n  pull_request_target:\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+                "        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n      - run: npm ci && npm test\n")
+    check("V121-GHA pull_request_target + write perms, no PR checkout -> MEDIUM",
+          sev_of(scan_files({".github/workflows/guard.yml": api_only}, pr), "cicd-gha-pull-request-target-write") == ["MEDIUM"])
+    check("V121-GHA pull_request_target + checkout of PR head -> CRITICAL",
+          sev_of(scan_files({".github/workflows/build.yml": checkout}, pr), "cicd-gha-pull-request-target-write") == ["CRITICAL"])
+
+    # Docs / examples / tests: one level lower and labelled; fixed-format secrets keep full severity
+    ex = scan_files({"docs_src/security/tutorial.py": "import jwt\nSECRET_KEY = 'a1b2c3d4e5f6'\ntok = jwt.encode({}, SECRET_KEY)\n",
+                     "docs/setup.py": "k = 'AKIA" + "IOSFODNN7ABCDEFG'\n"})
+    jw = [x for x in ex if x["rule"] == "auth-jwt-hardcoded-secret"]
+    aws = [x for x in ex if x["rule"] == "aws-access-key"]
+    check("V121-CTX JWT secret in docs_src/ is downgraded and labelled [Example/Docs]",
+          bool(jw) and all(x["severity"] == "MEDIUM" and x["detail"].startswith("[Example/Docs]") for x in jw), str(jw))
+    check("V121-CTX a real AWS key in docs/ keeps CRITICAL", bool(aws) and all(x["severity"] == "CRITICAL" for x in aws), str(aws))
+
+    # Performance: 3,000 typical source files must scan quickly (was ~8x slower before precompiled patterns)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        body = "".join(f"def handler_{i}(request):\n    value = request.args.get('q', '')\n    return render(value, page={i})\n\n" for i in range(40))
+        for i in range(3000):
+            (root / f"pkg{i % 30}").mkdir(exist_ok=True)
+            (root / f"pkg{i % 30}" / f"mod_{i}.py").write_text(body, encoding="utf-8")
+        t0 = time.time()
+        ai_sec_scan.scan_target(str(root), offline=True)
+        el = time.time() - t0
+        check("V121-PERF 3,000 Python files (480k lines) scan in < 60 s", el < 60.0, f"{el:.1f}s")
 
 
 def run_v120_audit_regressions(check) -> None:

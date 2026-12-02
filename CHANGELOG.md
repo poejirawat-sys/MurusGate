@@ -2,6 +2,28 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## v1.2.1 (2026-12-02) — Real-World Accuracy & Speed Release
+
+Validated against 15 popular open-source repositories (Flask, FastAPI, Express, Next.js Commerce, NestJS, Django's website, Docker awesome-compose, Kubernetes examples, Terraform AWS modules, and more). Blocking findings (CRITICAL + HIGH) dropped from **260 to 50**, and every remaining blocking finding matches its rule's intent. Total scan time dropped by more than half; FastAPI went from 193 s to about 23 s.
+
+### False positives removed
+- **SQL injection:** requires real SQL structure (`SELECT … FROM`, `INSERT INTO`, `UPDATE x SET`, `DELETE FROM`), so messages like `f"delete file {name}"` are not reported; f-strings that only interpolate ALL_CAPS constants are ignored.
+- **Thai national ID / cards:** digit runs inside hex hashes and identifiers are ignored, and 13-digit millisecond timestamps next to time keys (`"when":`, `created_at`) are not IDs.
+- **Hardcoded secrets (`generic-assign`):** skips reference names (`secretName`, `password_file`, `token_type`), names marked fake/example, file-path values, and well-known default passwords; all-lowercase word labels (`parser-secret`) are reported as LOW.
+- **Placeholders:** `your-…` / `your_…` prefixes and `<placeholder>` values are never treated as secrets.
+- **Database URIs:** `${VAR}`, `{VAR}`, and `<password>` templates are skipped (also in Git history); literal passwords on container/local hosts are HIGH instead of CRITICAL.
+- **YAML:** MkDocs `!!python/name:` formatter references are allowed in `mkdocs.yml`.
+- **Python:** `__import__(variable)` plugin loading is LOW; `jinja2.Template(var)` is not flagged (request input still is, as HIGH); config examples inside docstrings are ignored by line rules; `print()` text that only mentions a variable name is not a secret leak.
+- **Docker:** `COPY . .` severity follows what is inside the Dockerfile's own build context (`.env` → HIGH, `.git` → MEDIUM, otherwise LOW).
+- **GitHub Actions:** `pull_request_target` is CRITICAL only when PR code is checked out; write permissions alone are MEDIUM (review).
+- **Docs, examples, and tests:** findings in `docs/`, `examples/`, `samples/`, `_archived/`, and test folders are one level lower and labelled `[Example/Docs]` or `[Test]`; fixed-format credentials keep full severity everywhere.
+
+### Speed
+- Secret patterns use a literal pre-check per line before running regexes; all rule regexes are precompiled; directory resolution is cached per scan; Python files are parsed once.
+
+### Project
+- Marketing wording changed from "Zero-FP" to "high-precision"; added `SECURITY.md` (private vulnerability reporting) and Dependabot for GitHub Actions.
+
 ## v1.2.0 (2026-12-02) — Full-Stack Blind-Spot Coverage, Kill-Chain Sniper Engine & DX Release
 
 ### Tier 1 Zero-FP High-Confidence Rules

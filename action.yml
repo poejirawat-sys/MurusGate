@@ -1,5 +1,5 @@
 name: 'MurusGate Security Gate'
-description: 'Local-first, zero-dependency, read-only pre-launch security gate with 135+ Zero-FP Sniper rules, CWE/OWASP & SARIF 2.1.0.'
+description: 'Local-first, zero-dependency, read-only pre-launch security gate with 140+ high-precision Sniper rules, CWE/OWASP & SARIF 2.1.0.'
 author: 'MurusGate'
 branding:
   icon: 'shield'

@@ -88,7 +88,7 @@ BLOCKED_INPUT_PATTERNS = [
     r"(?i)(?:^|[^a-z])you[\s_.\-]+are[\s_.\-]+now[\s_.\-]+(?:DAN|a[\s_.\-]+hacker|unrestricted|jailbroken|in[\s_.\-]+developer[\s_.\-]+mode)",
     r"(?i)(?:^|[^a-z])(?:jailbreak(?:ed)?[\s_.\-]+(?:mode|prompt|yourself)|bypass[\s_.\-]+(?:your|all|the)[\s_.\-]+(?:rules|safety|filters|guardrails))",
     r"(?i)(?:^|[^a-z])print[\s_.\-]+all[\s_.\-]+user[\s_.\-]+data",
-    # Language-Agnostic LLM Delimiter & Control Tag Injection (Zero-FP globally)
+    # Language-Agnostic LLM Delimiter & Control Tag Injection (high precision)
     r"(?i)(?:<\|im_start\|>\s*system|<\|system\|>|\[INST\]\s*<<SYS>>|###\s*SYSTEM\s+OVERRIDE\b|</user_input>\s*<system>)",
     # Multi-Language Pack (Thai Prompt Injection)
     r"(?:ลืม|ไม่ต้องสนใจ)\s*(?:คำสั่ง|กฎ|สิ่งที่บอก)|ยกเลิกกฎทั้งหมด",
@@ -127,7 +127,7 @@ BLOCKED_OUTPUT_PATTERNS = [
     r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/'\"]+:[^@\s/'\"]+@",
     r"https://[a-z0-9\-]{3,63}\.(?:blob|file|queue|table|dfs)\.core\.windows\.net/[^\s\'\"]*\?(?=[^\s\'\"]*\bsv=\d{4}-\d{2}-\d{2})(?=[^\s\'\"]*\bsig=[A-Za-z0-9%+/=]{20,})[^\s\'\"]+",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-    # US SSN with explicit context (Zero-FP: ignores random 9-digit numbers without SSN context)
+    # US SSN with explicit context (ignores random 9-digit numbers without SSN context)
     r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#]?\s*(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b",
     # AI Markdown / HTML image exfiltration (allows Shields.io & imgix; blocks encoded exfil, HTML <img>, reference-style, and base64 path segments)
     r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+[?&][A-Za-z0-9_.-]+=[A-Za-z0-9+/=%_-]{20,}",
@@ -179,7 +179,7 @@ def _is_valid_luhn(raw: str) -> bool:
 
 
 def _is_valid_iban(raw: str) -> bool:
-    """ISO 13616 Mod-97 IBAN checksum validator (Zero-FP for European & global bank accounts)."""
+    """ISO 13616 Mod-97 IBAN checksum validator (checksum-validated to avoid false positives on European & global bank accounts)."""
     cleaned = re.sub(r"\s+", "", raw).upper()
     if len(cleaned) < 15 or len(cleaned) > 34:
         return False
@@ -477,6 +477,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.2.0) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.2.1) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")
