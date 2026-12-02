@@ -130,10 +130,12 @@ BLOCKED_OUTPUT_PATTERNS = [
     # US SSN with explicit context (ignores random 9-digit numbers without SSN context)
     r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#]?\s*(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b",
     # AI Markdown / HTML image exfiltration (allows Shields.io & imgix; blocks encoded exfil, HTML <img>, reference-style, and base64 path segments)
-    r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+[?&][A-Za-z0-9_.-]+=[A-Za-z0-9+/=%_-]{20,}",
+    # A purely numeric value of up to 32 digits (cache-buster / timestamp such as ?v=1700000000123) is allowed;
+    # anything longer, or containing letters/symbols, is still treated as possible encoded exfiltration.
+    r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+[?&][A-Za-z0-9_.-]+=(?!\d{20,32}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{20,}",
     r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+\?[^)\s]*(?:secret|token|key|pass|data|exfil|leak|prompt|history|session|cookie)=",
     r"(?i)<img\b[^>]*\bsrc\s*=\s*[\"']?https?://[^\"'\s>]+\?[^\"'\s>]{8,}",
-    r"(?im)^\s*\[[^\]]+\]:\s*https?://\S+\?\S*=[A-Za-z0-9+/=%_-]{16,}",
+    r"(?im)^\s*\[[^\]]+\]:\s*https?://\S+\?\S*=(?!\d{16,32}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{16,}",
     r"!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]*/(?=[A-Za-z0-9_-]{40,})(?=[^/\)\n]{0,256}[A-Z])(?=[^/\)\n]{0,256}[a-z])(?=[^/\)\n]{0,256}\d)[A-Za-z0-9_-]{40,}",
 ]
 
@@ -477,6 +479,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.2.2) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.2.3) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")

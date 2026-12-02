@@ -2,6 +2,16 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## v1.2.3 (2026-12-02) — External Review Fixes
+
+Fixes for issues confirmed from an external code review of v1.2.2. Each fix has a regression test (`V123-*` in `aisec_selftest_sniper.py`).
+
+- **Supabase RLS (false positive):** `ALTER TABLE "public"."users" DISABLE …` followed by `ALTER TABLE public.users ENABLE …` (or the reverse) is now recognized as the same table. Previously the different quoting made them look like two tables, which reported a CRITICAL finding even though RLS had been re-enabled, and showed a mangled table name (`public"."users`).
+- **Guardrails (false positive):** Markdown images whose query value is purely numeric and at most 32 digits (cache-busters and timestamps such as `?v=1700000000123`) are no longer redacted as exfiltration. Encoded values, values that mix digits and letters, and numeric values longer than 32 digits are still blocked, whatever the parameter name.
+- **SQL injection (false negative):** f-string queries that start with a `/* … */` comment or optimizer hint (for example `f"/* trace */ SELECT … FROM t WHERE id = {x}"`) are now reported.
+- **Python 3.10 lockfiles:** the fallback parser for `uv.lock` / `poetry.lock` / `Cargo.lock` now accepts TOML single-quoted (literal) strings, so those packages are no longer skipped in OSV checks on Python 3.10.
+- **Git history scan (robustness):** `git log -p` output is now read with an 8 MB cap instead of being loaded into memory in full, so a repository with very large text commits cannot make the scan use excessive memory.
+
 ## v1.2.2 (2026-12-02) — Marketplace Metadata Fix
 
 - **GitHub Marketplace:** shortened the `action.yml` description to 116 characters. v1.2.1's reworded description was 128 characters, over the Marketplace limit of 124, so v1.2.1 could not be published to the Marketplace. Use v1.2.2; it contains every v1.2.1 change below.

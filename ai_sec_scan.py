@@ -14,6 +14,7 @@ import shutil
 import signal
 import tempfile
 import subprocess
+import threading
 import stat
 import sys
 import urllib.parse
@@ -21,7 +22,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 SKIP_DIRS = {
     ".git",
@@ -133,6 +134,52 @@ def _is_safe_regular_file(p: Path, root_path: Path) -> bool:
 
 
 def _git(args, cwd, timeout, literal=True):
+    cmd, env = _git_cmd_env(args, literal)
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, cwd=str(cwd), creationflags=CREATE_NO_WINDOW, env=env,
+    )
+
+
+GIT_HISTORY_MAX_BYTES = 8 * 1024 * 1024  # cap on `git log -p` output read by the history-leak check
+
+
+def _git_capped_stdout(args, cwd, timeout, max_bytes, literal=True):
+    """Run git like _git(), but keep at most max_bytes of stdout and stop git once the cap is reached.
+
+    Returns the (possibly truncated) stdout text, or None if git failed or timed out before the cap.
+    Used where output size is attacker-controlled (e.g. `git log -p` of a scanned repository).
+    """
+    cmd, env = _git_cmd_env(args, literal)
+    p = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        cwd=str(cwd), creationflags=CREATE_NO_WINDOW, env=env,
+    )
+    timer = threading.Timer(timeout, p.kill)
+    timer.daemon = True
+    timer.start()
+    chunks, total, capped = [], 0, False
+    try:
+        while total < max_bytes:
+            b = p.stdout.read(min(65536, max_bytes - total))
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+        capped = total >= max_bytes
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            p.kill()
+        p.stdout.close()
+        p.wait()
+    if not capped and p.returncode != 0:
+        return None
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _git_cmd_env(args, literal):
     cmd = [
         _resolve_exe("git"),
         "-c", "core.fsmonitor=false",
@@ -156,11 +203,7 @@ def _git(args, cwd, timeout, literal=True):
         GIT_PAGER="cat",
         GIT_OPTIONAL_LOCKS="0",
     )
-    return subprocess.run(
-        cmd + list(args),
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout, cwd=str(cwd), creationflags=CREATE_NO_WINDOW, env=env,
-    )
+    return cmd + list(args), env
 
 
 def _run_killable(cmd, cwd, timeout, env=None):
@@ -465,13 +508,14 @@ def _parse_toml_lockfile(lock_path: Path) -> list[tuple[str, str]]:
             continue
         if not in_pkg:
             continue
-        m_n = re.match(r'^name\s*=\s*"([^"]+)"', st)
+        # TOML allows basic ("...") and literal ('...') strings.
+        m_n = re.match(r'''^name\s*=\s*(?:"([^"]+)"|'([^']+)')''', st)
         if m_n:
-            cur_name = m_n.group(1)
+            cur_name = m_n.group(1) or m_n.group(2)
             continue
-        m_v = re.match(r'^version\s*=\s*"([^"]+)"', st)
+        m_v = re.match(r'''^version\s*=\s*(?:"([^"]+)"|'([^']+)')''', st)
         if m_v:
-            cur_ver = m_v.group(1)
+            cur_ver = m_v.group(1) or m_v.group(2)
     if in_pkg and cur_name and cur_ver:
         pkgs.append((cur_name, cur_ver))
     return pkgs
@@ -1068,9 +1112,10 @@ PYTHON_CODE_PATTERNS = [
     (
         "sql-injection-risk",
         # Requires real SQL structure (SELECT ... FROM / INSERT INTO / UPDATE x SET / DELETE FROM), so English
-        # messages such as f"delete file {name}" or f"update {key}" are not reported.
-        r"""(?i)(?:f"(?=\s*(?:SELECT\b[^"]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^"]*\{[^}]+\}"""
-        r"""|f'(?=\s*(?:SELECT\b[^']*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^']*\{[^}]+\})""",
+        # messages such as f"delete file {name}" or f"update {key}" are not reported. Leading /* ... */ comments
+        # (query hints, tracing tags) are skipped before the SQL keyword.
+        r"""(?i)(?:f"(?=\s*(?:/\*(?:(?!\*/)[^"])*\*/\s*)*(?:SELECT\b[^"]*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^"]*\{[^}]+\}"""
+        r"""|f'(?=\s*(?:/\*(?:(?!\*/)[^'])*\*/\s*)*(?:SELECT\b[^']*\bFROM\b|INSERT\s+INTO\b|UPDATE\s+[\w."`\[\]]+\s+SET\b|DELETE\s+FROM\b))[^']*\{[^}]+\})""",
         "HIGH",
         "Potential SQL Injection via Python f-string query",
         "Use parameterized queries (e.g., cursor.execute('SELECT ... WHERE id = ?', (id,))).",
@@ -3061,11 +3106,12 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     continue
                 m_en = re.search(r'(?i)\bALTER\s+TABLE\s+(?:ONLY\s+)?([\w.\"]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\b', line)
                 if m_en:
-                    table_last_state[m_en.group(1).strip('"').lower()] = ("ENABLE", i)
+                    # Drop every quote so "public"."users", public.users and "public".users are one table.
+                    table_last_state[m_en.group(1).replace('"', '').lower()] = ("ENABLE", i)
                     continue
                 m_dis = re.search(r'(?i)\bALTER\s+TABLE\s+(?:ONLY\s+)?([\w.\"]+)\s+DISABLE\s+ROW\s+LEVEL\s+SECURITY\b', line)
                 if m_dis:
-                    table_last_state[m_dis.group(1).strip('"').lower()] = ("DISABLE", i)
+                    table_last_state[m_dis.group(1).replace('"', '').lower()] = ("DISABLE", i)
             for tbl, (state, line_no) in table_last_state.items():
                 if state == "DISABLE":
                     sev_sql = "INFO" if is_down else "CRITICAL"
@@ -4550,19 +4596,21 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         if not is_git_repo:
             return
         try:
-            r = _git(
+            # The scanned repository controls how large this diff is, so read at most GIT_HISTORY_MAX_BYTES
+            # instead of buffering the whole `git log -p` output in memory.
+            hist_out = _git_capped_stdout(
                 [
                     "log", "-n", "15", "-p", "--unified=0", "--no-color", "--no-textconv", "--no-ext-diff",
                     "--", ".", ":!*package-lock.json", ":!*.lock", ":!*test-vectors.json", ":!*.min.js",
                 ],
-                root_path, 8, literal=False,
+                root_path, 8, GIT_HISTORY_MAX_BYTES, literal=False,
             )
-            if r.returncode != 0 or not r.stdout:
+            if not hist_out:
                 return
             current_commit = "unknown"
             current_file = "git-history"
             seen_hist = set()
-            for line_idx, line in enumerate(r.stdout.splitlines()):
+            for line_idx, line in enumerate(hist_out.splitlines()):
                 if line_idx > 15000:
                     break
                 if line.startswith("commit "):
