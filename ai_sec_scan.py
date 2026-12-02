@@ -21,7 +21,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 SKIP_DIRS = {
     ".git",

@@ -345,6 +345,31 @@ def _m4():
 
 check("R-M4", "action.yml passes inputs via env:, not inline in run:", _m4)
 
+
+def _m7_marketplace():
+    """GitHub Marketplace rejects a release whose action.yml metadata breaks its rules
+    (found when publishing v1.2.1: the description was 128 characters)."""
+    yml = (HERE / "action.yml").read_text(encoding="utf-8")
+    name = re.search(r"^name:\s*'?\"?(.*?)'?\"?\s*$", yml, re.M)
+    desc = re.search(r"^description:\s*'?\"?(.*?)'?\"?\s*$", yml, re.M)
+    icon = re.search(r"^\s+icon:\s*'?\"?([\w-]+)", yml, re.M)
+    color = re.search(r"^\s+color:\s*'?\"?([\w-]+)", yml, re.M)
+    problems = []
+    if not name or not name.group(1).strip():
+        problems.append("missing name")
+    if not desc or not desc.group(1).strip():
+        problems.append("missing description")
+    elif len(desc.group(1)) >= 125:
+        problems.append(f"description is {len(desc.group(1))} chars (Marketplace limit: under 125)")
+    if not icon or not color:
+        problems.append("missing branding icon/color")
+    elif color.group(1) not in ("white", "black", "yellow", "blue", "green", "orange", "red", "purple", "gray-dark"):
+        problems.append(f"unsupported branding color {color.group(1)!r}")
+    return (not problems, "; ".join(problems))
+
+
+check("R-M7", "action.yml meets GitHub Marketplace metadata rules (description < 125 chars, branding)", _m7_marketplace)
+
 # ---- M2: guardrails markdown exfil ----
 LONG = "c2VjcmV0X2N1c3RvbWVyX2xpc3RfMTIzNDU2"
 check("R-M2a", "Shields.io badge image is allowed", lambda: (

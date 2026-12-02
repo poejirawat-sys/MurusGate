@@ -2,6 +2,11 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## v1.2.2 (2026-12-02) — Marketplace Metadata Fix
+
+- **GitHub Marketplace:** shortened the `action.yml` description to 116 characters. v1.2.1's reworded description was 128 characters, over the Marketplace limit of 124, so v1.2.1 could not be published to the Marketplace. Use v1.2.2; it contains every v1.2.1 change below.
+- **Release check:** new required release test `R-M7` verifies `action.yml` meets Marketplace metadata rules (description under 125 characters, name, branding icon and color) before a tag is cut.
+
 ## v1.2.1 (2026-12-02) — Real-World Accuracy & Speed Release
 
 Validated against 15 popular open-source repositories (Flask, FastAPI, Express, Next.js Commerce, NestJS, Django's website, Docker awesome-compose, Kubernetes examples, Terraform AWS modules, and more). Blocking findings (CRITICAL + HIGH) dropped from **260 to 50**, and every remaining blocking finding matches its rule's intent. Total scan time dropped by more than half; FastAPI went from 193 s to about 23 s.
