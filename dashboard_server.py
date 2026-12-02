@@ -876,7 +876,7 @@ def main():
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     print("=" * 56)
-    print("  MurusGate v1.1.0 — Pre-Launch Security Gate")
+    print(f"  MurusGate v{ai_sec_scan.__version__} — Pre-Launch Security Gate")
     print(f"  URL:        {url}")
     print(f"  Workspace:  {BASE}")
     print(f"  Quarantine: {QUARANTINE_DIR}")
