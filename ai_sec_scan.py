@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import ast
+import base64
+import bisect
 import fnmatch
+import hashlib
 import html
 import json
 import os
@@ -17,7 +20,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 SKIP_DIRS = {
     ".git",
@@ -52,7 +55,16 @@ SKIP_FILES = {
     "custom_rules.json",
     ".telegram_config.json",
 }
-NON_SUPPRESSIBLE_RULES = {"ast-obfuscated-exec", "ast-env-exfiltration", "js-obfuscated-exec", "supply-chain-npm-install-script", "env-in-git", "ai-agent-poisoned-instructions", "ai-skill-binary-sideload"}
+NON_SUPPRESSIBLE_RULES = {
+    "ast-obfuscated-exec",
+    "ast-env-exfiltration",
+    "js-obfuscated-exec",
+    "supply-chain-npm-install-script",
+    "supply-chain-python-setup-backdoor",
+    "env-in-git",
+    "ai-agent-poisoned-instructions",
+    "ai-skill-binary-sideload",
+}
 VALID_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 GENERATED_REPORT_FILES = {"last_report.json", "report.json", "pip_output.json", "scan_history.json"}
 _TOOL_DIR = Path(sys.executable).parent.resolve() if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
@@ -65,16 +77,23 @@ TOOL_OWN_FILES = {(d / n).resolve() for d in _TOOL_DIRS for n in SKIP_FILES}
 
 SECRET_EXTS = (
     ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".dart", ".plist",
-    ".json", ".yaml", ".yml", ".txt", ".md", ".sh", ".bash", ".bat", ".php", ".rb", ".go",
-    ".rules", ".toml", ".ini", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf", ".ps1", ".ex", ".exs", ".erl", ".java", ".cs", ".mdc", ".pem", ".key",
+    ".json", ".jsonc", ".yaml", ".yml", ".txt", ".md", ".sh", ".bash", ".bat", ".php", ".rb", ".go",
+    ".rules", ".toml", ".ini", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf", ".ps1",
+    ".ex", ".exs", ".erl", ".java", ".kt", ".cs", ".mdc", ".pem", ".key",
 )
 SENSITIVE_SCAN_FILENAMES = {
     "dockerfile", "docker-compose.yml", "docker-compose.yaml", "containerfile",
     ".cursorrules", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "deploy_key", "credentials",
+    "androidmanifest.xml", "info.plist", "tauri.conf.json", "wrangler.toml", "wrangler.jsonc",
 }
+SENSITIVE_STATE_FILENAMES = {"terraform.tfstate", "terraform.tfstate.backup", ".pgpass", ".my.cnf", "kubeconfig"}
+SENSITIVE_SIGNING_KEY_EXTS = (".keystore", ".jks", ".p12", ".pfx")
+APPLE_AUTHKEY_P8_RE = re.compile(r"^AuthKey_[A-Z0-9]{10}\.p8$")
+FIREBASE_ADMINSDK_FILE_RE = re.compile(r"(?i)firebase-adminsdk-[a-z0-9_-]+\.json$")
 JS_TS_EXTS = {".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"}
-CODE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".sh", ".bash", ".bat", ".php", ".rb", ".go", ".ex", ".exs", ".erl", ".java", ".cs"}
-CONFIG_EXTS = {".rules", ".json", ".yaml", ".yml", ".toml", ".ini", ".py", ".js", ".ts", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf"}
+CODE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".sh", ".bash", ".bat", ".php", ".rb", ".go", ".ex", ".exs", ".erl", ".java", ".kt", ".cs"}
+CONFIG_EXTS = {".rules", ".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".py", ".js", ".ts", ".tf", ".hcl", ".sql", ".conf", ".cfg", ".bicep", ".cnf"}
+LOCALE_PATH_PARTS = {"locale", "locales", "i18n", "l10n", "translations", "lang", "langs"}
 FIREBASE_CLIENT_FILES = {"google-services.json", "googleservice-info.plist", "firebase_options.dart"}
 
 MAX_SIZE = 2 * 1024 * 1024
@@ -167,7 +186,7 @@ PDPA_DATA_FILE_RE = re.compile(
     r"(?i)(customer|client|member|employee|payroll|juristic|pdpa|contact|salary|tax|legal|patient).*\.(csv|xlsx|xls)$"
 )
 GIT_HIST_SECRET_PATTERNS = [
-    ("openai-key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
+    ("openai-key", re.compile(r"\bsk-(?!ant-|or-v1-)(?:proj-)?[A-Za-z0-9_\-]{20,}")),
     ("anthropic-key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
     ("stripe-live-key", re.compile(r"\b(?:sk|rk)_live_[0-9a-zA-Z]{24,}")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -186,7 +205,7 @@ GIT_HIST_SECRET_PATTERNS = [
     ("discord-bot-token", re.compile(r"\b[MN][A-Za-z0-9]{23,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b")),
 ]
 
-# v1.1.0 High-confidence, fixed-prefix + fixed-length token formats (aligned with Gitleaks rule definitions).
+# v1.1.0+ High-confidence, fixed-prefix + fixed-length token formats (aligned with Gitleaks rule definitions).
 EXTRA_SECRET_PATTERNS = [
     ("github-fine-grained-pat", r"\bgithub_pat_[A-Za-z0-9_]{82}\b", "CRITICAL", "GitHub fine-grained Personal Access Token"),
     ("slack-webhook-url", r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}", "HIGH", "Slack incoming webhook URL"),
@@ -198,8 +217,51 @@ EXTRA_SECRET_PATTERNS = [
     ("xai-api-key", r"\bxai-[A-Za-z0-9]{80}\b", "CRITICAL", "xAI (Grok) API key"),
     ("azure-storage-account-key", r"AccountKey=[A-Za-z0-9+/]{86}==", "CRITICAL", "Azure Storage account key in connection string"),
     ("mailchimp-api-key", r"\b[0-9a-f]{32}-us\d{1,2}\b", "HIGH", "Mailchimp API key"),
+    # v1.2.0 Modern AI / SaaS / Cloud / APAC fixed-prefix tokens (Zero-FP)
+    ("openrouter-api-key", r"\bsk-or-v1-[a-f0-9]{64}\b", "CRITICAL", "OpenRouter API key"),
+    ("perplexity-api-key", r"\bpplx-[A-Za-z0-9]{48}\b", "CRITICAL", "Perplexity AI API key"),
+    ("replicate-api-token", r"\br8_[A-Za-z0-9]{37}\b", "CRITICAL", "Replicate API token"),
+    ("resend-api-key", r"\bre_(?=[A-Za-z0-9_]{28,48}\b)(?=[A-Za-z0-9_]*[0-9])(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[a-z])[A-Za-z0-9]{8,16}_[A-Za-z0-9]{20,32}\b", "CRITICAL", "Resend API key"),
+    ("supabase-pat", r"\bsbp_[a-f0-9]{40}\b", "CRITICAL", "Supabase Personal Access Token"),
+    ("planetscale-token", r"\bpscale_(?:tkn|pw)_[A-Za-z0-9_.\-]{32,}\b", "CRITICAL", "PlanetScale database token"),
+    ("posthog-personal-api-key", r"\bphx_[A-Za-z0-9]{32,}\b", "CRITICAL", "PostHog Personal API key (private admin scope)"),
+    ("hashicorp-vault-token", r"\bhvs\.[A-Za-z0-9_\-]{24,}\b", "CRITICAL", "HashiCorp Vault service token"),
+    ("databricks-token", r"\bdapi[a-f0-9]{32}(?:-\d)?\b", "CRITICAL", "Databricks Personal Access Token"),
+    ("omise-live-secret-key", r"\bskey_live_[a-z0-9]{18,}\b", "CRITICAL", "Omise Live Secret Key"),
+    ("age-secret-key", r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b", "CRITICAL", "age encryption private secret key"),
+    ("aws-session-key", r"\bASIA[0-9A-Z]{16}\b", "HIGH", "AWS STS Temporary Session Access Key ID"),
 ]
 GIT_HIST_SECRET_PATTERNS.extend((r, re.compile(p)) for r, p, _s, _d in EXTRA_SECRET_PATTERNS)
+
+JWT_CANDIDATE_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")
+
+
+def _sql_fstring_only_constants(line: str) -> bool:
+    """True when every {...} interpolated into an SQL f-string is an ALL_CAPS constant (e.g. {TABLE})."""
+    fields = re.findall(r"\{([^{}]+)\}", line)
+    return bool(fields) and all(
+        re.fullmatch(r"\s*[A-Z][A-Z0-9_]*(?:\.[A-Z][A-Z0-9_]*)*\s*(?:![rsa])?(?::[^{}]*)?", f) for f in fields
+    )
+
+
+def _is_supabase_service_role_jwt(token: str) -> bool:
+    """Decode JWT payload with base64url (Zero-Dep) and return True ONLY for role='service_role'."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    payload_b64 = parts[1]
+    pad = "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(payload_b64 + pad)
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("role", "")).strip() != "service_role":
+        return False
+    # Confirm Supabase / standard JWT shape (never triggers on anon keys)
+    return data.get("iss") == "supabase" or "ref" in data or ("iat" in data and "exp" in data)
 
 
 def _is_valid_thai_id(raw: str) -> bool:
@@ -274,6 +336,431 @@ def _parse_pubspec_lock(lock_path: Path) -> list[tuple[str, str]]:
                 pkgs.append((cur_pkg, m_ver.group(1)))
                 cur_pkg = None
     return pkgs
+
+
+def _parse_toml_lockfile(lock_path: Path) -> list[tuple[str, str]]:
+    """Parse [[package]] name/version entries from uv.lock, poetry.lock, or Cargo.lock (Python 3.10+ zero-dep)."""
+    pkgs: list[tuple[str, str]] = []
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return pkgs
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(raw)
+        entries = data.get("package", [])
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    n = entry.get("name")
+                    v = entry.get("version")
+                    if isinstance(n, str) and isinstance(v, str) and n and v:
+                        pkgs.append((n, v))
+        return pkgs
+    except ModuleNotFoundError:
+        pass
+    except Exception:
+        return pkgs
+    # Python 3.10 zero-dependency fallback for [[package]] blocks
+    in_pkg = False
+    cur_name = None
+    cur_ver = None
+    for line in raw.splitlines():
+        st = line.strip()
+        if st == "[[package]]":
+            if in_pkg and cur_name and cur_ver:
+                pkgs.append((cur_name, cur_ver))
+            in_pkg = True
+            cur_name = None
+            cur_ver = None
+            continue
+        if st.startswith("[") and st != "[[package]]":
+            if in_pkg and cur_name and cur_ver:
+                pkgs.append((cur_name, cur_ver))
+            in_pkg = False
+            cur_name = None
+            cur_ver = None
+            continue
+        if not in_pkg:
+            continue
+        m_n = re.match(r'^name\s*=\s*"([^"]+)"', st)
+        if m_n:
+            cur_name = m_n.group(1)
+            continue
+        m_v = re.match(r'^version\s*=\s*"([^"]+)"', st)
+        if m_v:
+            cur_ver = m_v.group(1)
+    if in_pkg and cur_name and cur_ver:
+        pkgs.append((cur_name, cur_ver))
+    return pkgs
+
+
+def _parse_go_sum(lock_path: Path) -> list[tuple[str, str]]:
+    """Parse unique (module, version) pairs from go.sum for OSV.dev Go ecosystem queries."""
+    seen: set[tuple[str, str]] = set()
+    pkgs: list[tuple[str, str]] = []
+    try:
+        lines = lock_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return pkgs
+    for line in lines:
+        parts = line.strip().split()
+        if len(parts) < 3:
+            continue
+        mod = parts[0]
+        ver = parts[1].removesuffix("/go.mod").lstrip("v")
+        if not mod or not ver or (mod, ver) in seen:
+            continue
+        seen.add((mod, ver))
+        pkgs.append((mod, ver))
+    return pkgs
+
+
+def _has_catastrophic_backtracking(pattern: str) -> bool:
+    """Linear-time structural regex analyzer for ReDoS nested quantifiers & overlapping alternations (Zero-FP)."""
+    if not pattern or len(pattern) > 1000:
+        return False
+    # Parse top-level & nested groups while skipping escapes and [...] char classes
+    n = len(pattern)
+
+    def _read_quantifier(pos: int) -> tuple[str, int]:
+        if pos >= n:
+            return "", pos
+        ch = pattern[pos]
+        if ch in ("+", "*"):
+            end = pos + 1
+            if end < n and pattern[end] in ("?", "+"):
+                end += 1
+            return ch, end
+        if ch == "?":
+            end = pos + 1
+            if end < n and pattern[end] in ("?", "+"):
+                end += 1
+            return "?", end
+        if ch == "{":
+            close = pattern.find("}", pos + 1, min(n, pos + 16))
+            if close != -1:
+                body = pattern[pos + 1 : close]
+                if re.fullmatch(r"\d+(?:,\d*)?", body):
+                    end = close + 1
+                    if end < n and pattern[end] in ("?", "+"):
+                        end += 1
+                    if "," in body:
+                        lo_s, hi_s = body.split(",", 1)
+                        if hi_s == "" or int(hi_s) >= 10:
+                            return "+", end
+                        if int(lo_s) == 0:
+                            return "?", end
+                    elif int(body) >= 10:
+                        # An exact large repeat such as (.*a){12} backtracks polynomially (n^12), like "+".
+                        return "+", end
+                    return "", end
+        return "", pos
+
+    def _tokenize_group(body: str) -> list[list[tuple[str, str, bool]]]:
+        """Split a group body by top-level '|' into branches of (atom, quant, is_wildcard)."""
+        branches: list[list[tuple[str, str, bool]]] = [[]]
+        i = 0
+        m = len(body)
+        while i < m:
+            c = body[i]
+            if c == "|":
+                branches.append([])
+                i += 1
+                continue
+            if c == "\\":
+                atom = body[i : i + 2]
+                i += 2
+                is_wild = atom in (r"\w", r"\d", r"\s", r"\S", r"\W", r"\D")
+            elif c == "[":
+                j = i + 1
+                if j < m and body[j] == "^":
+                    j += 1
+                if j < m and body[j] == "]":
+                    j += 1
+                while j < m and body[j] != "]":
+                    if body[j] == "\\" and j + 1 < m:
+                        j += 2
+                    else:
+                        j += 1
+                atom = body[i : min(m, j + 1)]
+                i = min(m, j + 1)
+                is_wild = False
+            elif c == "(":
+                depth = 1
+                j = i + 1
+                in_cls = False
+                while j < m and depth > 0:
+                    cj = body[j]
+                    if cj == "\\" and j + 1 < m:
+                        j += 2
+                        continue
+                    if cj == "[" and not in_cls:
+                        in_cls = True
+                    elif cj == "]" and in_cls:
+                        in_cls = False
+                    elif not in_cls:
+                        if cj == "(":
+                            depth += 1
+                        elif cj == ")":
+                            depth -= 1
+                    j += 1
+                atom = body[i:j]
+                i = j
+                is_wild = False
+            elif c in ("^", "$"):
+                i += 1
+                continue
+            else:
+                atom = c
+                i += 1
+                is_wild = (c == ".")
+            # Read quantifier within body
+            q = ""
+            if i < m and body[i] in ("+", "*", "?"):
+                q = body[i]
+                i += 1
+                if i < m and body[i] in ("?", "+"):
+                    i += 1
+            elif i < m and body[i] == "{":
+                close = body.find("}", i + 1, min(m, i + 16))
+                if close != -1 and re.fullmatch(r"\d+(?:,\d*)?", body[i + 1 : close]):
+                    qbody = body[i + 1 : close]
+                    if "," in qbody:
+                        lo_s, hi_s = qbody.split(",", 1)
+                        if hi_s == "" or int(hi_s) >= 10:
+                            q = "+"
+                        elif int(lo_s) == 0:
+                            q = "?"
+                    i = close + 1
+                    if i < m and body[i] in ("?", "+"):
+                        i += 1
+            branches[-1].append((atom, q, is_wild))
+        return branches
+
+    # Walk the pattern to locate every (...) group and inspect quantified groups
+    stack: list[int] = []
+    i = 0
+    in_class = False
+    while i < n:
+        c = pattern[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "[" and not in_class:
+            in_class = True
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            continue
+        if c == "]" and in_class:
+            in_class = False
+            i += 1
+            continue
+        if not in_class:
+            if c == "(":
+                stack.append(i)
+            elif c == ")" and stack:
+                start = stack.pop()
+                outer_q, next_i = _read_quantifier(i + 1)
+                if outer_q in ("+", "*"):
+                    inner = pattern[start + 1 : i]
+                    # Skip lookarounds and comments
+                    if inner.startswith(("?=", "?!", "?<=", "?<!", "?#")):
+                        i = next_i
+                        continue
+                    # Strip non-capturing / named-group / flag prefix
+                    inner = re.sub(r"^\?(?:[aiLmsux-]+:|:|P<[^>]+>|<[^>]+>)", "", inner)
+                    branches = _tokenize_group(inner)
+                    # Check 1: Nested unbounded quantifier without a disjoint mandatory separator
+                    for br in branches:
+                        if not br:
+                            continue
+                        has_unbounded = any(q in ("+", "*") for _a, q, _w in br)
+                        if not has_unbounded:
+                            continue
+                        has_dot_unbounded = any(a == "." and q in ("+", "*") for a, q, _w in br)
+                        # A mandatory unquantified literal/escape acts as a separator UNLESS a wildcard '.' can match it
+                        has_hard_sep = any(
+                            q == "" and not w and not a.startswith("(")
+                            for a, q, w in br
+                        )
+                        if not has_hard_sep or has_dot_unbounded:
+                            return True
+                    # Check 2: Overlapping prefix alternation inside unbounded quantifier e.g. (a|aa)+ or (\w|\d)+
+                    if len(branches) >= 2:
+                        plain_branches: list[tuple[str, ...]] = []
+                        class_atoms = set()
+                        newline_atoms = (r"\n", r"\r")
+                        for br in branches:
+                            if len(br) == 1 and br[0][1] in ("", "+", "*"):
+                                atom = br[0][0]
+                                if atom in (r"\w", r"\d", "."):
+                                    class_atoms.add(atom)
+                            if br and all(q == "" for _a, q, _w in br):
+                                plain_branches.append(tuple(a for a, _q, _w in br))
+                        if r"\w" in class_atoms and r"\d" in class_atoms:
+                            return True
+                        if "." in class_atoms:
+                            # "." overlaps another branch unless that branch only matches newlines,
+                            # e.g. (.|\n)* is a common, linear multiline idiom.
+                            others = [br for br in branches if not (len(br) == 1 and br[0][0] == ".")]
+                            if any(not all(a in newline_atoms for a, _q, _w in br) for br in others if br):
+                                return True
+                        # One branch is an exact prefix of another, e.g. (a|aa)+ or (\d|\d\d)+
+                        for idx_a, ba in enumerate(plain_branches):
+                            for idx_b, bb in enumerate(plain_branches):
+                                if idx_a != idx_b and ba and bb and len(ba) < len(bb) and bb[:len(ba)] == ba:
+                                    return True
+                i = next_i
+                continue
+        i += 1
+    return False
+
+
+_JS_NON_FUNC_KEYWORDS = {"if", "for", "while", "switch", "catch", "with", "else", "try", "finally", "do"}
+
+
+def _strip_js_comments_preserving_lines(code: str) -> str:
+    """Strip JS/TS // and /* */ comments while preserving string literals and line count."""
+    out = []
+    i = 0
+    n = len(code)
+    while i < n:
+        c = code[i]
+        if c in ("'", '"', "`"):
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = code[i]
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if ch == quote:
+                    break
+            continue
+        if c == "/" and i + 1 < n and code[i + 1] == "/":
+            while i < n and code[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and code[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"):
+                if code[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _iter_js_function_blocks(text: str) -> list[tuple[str, int, str]]:
+    """Extract (func_name, start_line, body) blocks from JS/TS code using brace balancing."""
+    cleaned = _strip_js_comments_preserving_lines(text)
+    blocks: list[tuple[str, int, str]] = []
+    n = len(cleaned)
+    # Parameter lists are bounded ({0,300}) so a long run of "name(" without ")" cannot make
+    # the header search quadratic.
+    hdr_re = re.compile(
+        r"(?:"
+        r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\([^)]{0,300}\)\s*\{"
+        r"|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function\s*\([^)]{0,300}\)|\([^)]{0,300}\)\s*=>|[A-Za-z_$][\w$]*\s*=>)\s*\{"
+        r"|(?<![.\w$])([A-Za-z_$][\w$]*)\s*\([^)]{0,300}\)\s*\{"
+        r")"
+    )
+    # Match every brace once in a single linear pass (skipping string literals), instead of
+    # re-scanning from each function header, which is quadratic on unbalanced input.
+    brace_match: dict[int, int] = {}
+    stack: list[int] = []
+    i = 0
+    while i < n:
+        c = cleaned[i]
+        if c in ("'", '"', "`"):
+            q = c
+            i += 1
+            while i < n:
+                if cleaned[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if cleaned[i] == q:
+                    break
+                i += 1
+        elif c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            brace_match[stack.pop()] = i
+        i += 1
+    line_starts = [0] + [k + 1 for k, ch in enumerate(cleaned) if ch == "\n"]
+    for m in hdr_re.finditer(cleaned):
+        fn_name = m.group(1) or m.group(2) or m.group(3) or ""
+        if fn_name in _JS_NON_FUNC_KEYWORDS:
+            continue
+        brace_pos = m.end() - 1
+        close = brace_match.get(brace_pos)
+        if close is None:
+            continue
+        start_line = bisect.bisect_right(line_starts, m.start())
+        blocks.append((fn_name, start_line, cleaned[brace_pos:close + 1]))
+    return blocks
+
+
+_PROTO_GUARD_RE = re.compile(r"\b(?:__proto__|prototype|constructor)\b|Object\.create\s*\(\s*null\s*\)|\bnew\s+Map\b")
+_PROTO_LOOP_RE = re.compile(r"\b(?:for\s*\([^)]*\b(?:in|of)\b|Object\.(?:keys|entries)\s*\()")
+_PROTO_SPLIT_DOT_RE = re.compile(r"""\.split\s*\(\s*['"]\.['"]\s*\)""")
+_PROTO_WALK_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*=\s*\1\s*\[")
+_PROTO_REQ_2LVL_RE = re.compile(
+    r"\b[A-Za-z_$][\w$]*\s*\[\s*req\.(?:body|query|params)\b[^\]]*\]\s*\[[^\]]+\]\s*="
+)
+
+
+def _check_js_prototype_pollution(text: str) -> list[tuple[int, str]]:
+    """Attacker Kill-Chain detector for JS/TS Prototype Pollution (requires >=2-level write AND missing guard)."""
+    hits: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+    for fn_name, start_line, body in _iter_js_function_blocks(text):
+        if _PROTO_GUARD_RE.search(body):
+            continue
+        # Chain A: Recursive deep-merge writing target[key] = ... without __proto__/constructor/prototype guard.
+        # Pollution needs the recursion to descend INTO the object being written (merge(target[k], src[k])
+        # + target[k] = ...). Clone/flatten helpers that write into a fresh local object are not flagged.
+        rec_bases: set[str] = set()
+        if fn_name and _PROTO_LOOP_RE.search(body):
+            for m_rec in re.finditer(rf"\b{re.escape(fn_name)}\s*\(([^)]{{0,300}})\)", body):
+                rec_bases.update(re.findall(r"\b([A-Za-z_$][\w$]*)\s*\[", m_rec.group(1)))
+        write_bases = set(re.findall(r"\b([A-Za-z_$][\w$]*)\s*\[[^\]]+\]\s*=(?!=)", body))
+        if rec_bases & write_bases:
+            if start_line not in seen_lines:
+                seen_lines.add(start_line)
+                hits.append((start_line, f"Recursive object merge function '{fn_name}()' writes dynamic keys without blocking __proto__/constructor/prototype (Prototype Pollution risk)."))
+            continue
+        # Chain B: Dotted-path setter (split('.') + cur = cur[part] + cur[last] = val) without guard
+        if _PROTO_SPLIT_DOT_RE.search(body) and _PROTO_WALK_RE.search(body) and re.search(r"\[[^\]]+\]\s*=", body):
+            if start_line not in seen_lines:
+                seen_lines.add(start_line)
+                hits.append((start_line, f"Dotted-path property setter '{fn_name}()' traverses nested keys without blocking __proto__/constructor/prototype (Prototype Pollution risk)."))
+            continue
+        # Chain C: Direct 2-level bracket write indexed by req.body/query/params without guard
+        if _PROTO_REQ_2LVL_RE.search(body):
+            if start_line not in seen_lines:
+                seen_lines.add(start_line)
+                hits.append((start_line, f"Nested bracket assignment indexed by request input in '{fn_name}()' without blocking __proto__/constructor/prototype (Prototype Pollution risk)."))
+    # Also catch top-level route callbacks with direct 2-level req.body/query/params write
+    cleaned = _strip_js_comments_preserving_lines(text)
+    if not _PROTO_GUARD_RE.search(cleaned):
+        for m in _PROTO_REQ_2LVL_RE.finditer(cleaned):
+            ln = cleaned.count("\n", 0, m.start()) + 1
+            if ln not in seen_lines:
+                seen_lines.add(ln)
+                hits.append((ln, "Direct 2-level bracket write indexed by request input without blocking __proto__/constructor/prototype (Prototype Pollution risk)."))
+    return hits
 
 
 def _group_npm_audit_vulnerabilities(vulns: dict) -> list[dict]:
@@ -378,7 +865,7 @@ def _load_custom_rules(root_path: Path) -> list[dict]:
 
 SECRET_PATTERNS = [
     ("google-api-key", r"AIza[0-9A-Za-z\-_]{35}", "CRITICAL", "Google / Firebase API key"),
-    ("openai-key", r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}", "CRITICAL", "OpenAI API key"),
+    ("openai-key", r"\bsk-(?!ant-|or-v1-)(?:proj-)?[A-Za-z0-9_\-]{20,}", "CRITICAL", "OpenAI API key"),
     ("anthropic-key", r"\bsk-ant-[A-Za-z0-9_\-]{20,}", "CRITICAL", "Anthropic API key"),
     ("stripe-live-key", r"\b(?:sk|rk)_live_[0-9a-zA-Z]{24,}", "CRITICAL", "Stripe Live Secret key"),
     ("aws-access-key", r"\bAKIA[0-9A-Z]{16}\b", "CRITICAL", "AWS Access Key"),
@@ -585,7 +1072,7 @@ JS_CODE_PATTERNS = [
     ),
     (
         "crypto-weak-prng-secret",
-        r"(?i)\b\w*(?:token|secret|password|passwd|otp|nonce|sessionId|session_id|apiKey|api_key|resetCode|authCode)\w*\s*=\s*[^\n/]*\bMath\.random\s*\(",
+        r"(?i)\b\w*(?:token|secret|password|passwd|otp|nonce|sessionId|session_id|sessionSecret|apiKey|api_key|resetCode|resetToken|verifyToken|authCode|authToken|csrfToken|tempPassword|recoveryCode)\w*\s*=\s*[^\n/]*\bMath\.random\s*\(",
         "HIGH",
         "Math.random() used to generate a security secret or token (CWE-338)",
         "Use crypto.randomBytes() or crypto.getRandomValues() for cryptographic randomness.",
@@ -738,7 +1225,9 @@ PHP_UNSAFE_UNSERIALIZE_RE = re.compile(r"""(?i)\bunserialize\s*\((?![^)]*['"]?al
 PHP_DYNAMIC_INCLUDE_RE = re.compile(r"\b(?:include|require)(?:_once)?\s*\(?[^;\n]{0,300}\$_(?:GET|POST|REQUEST|COOKIE)\b")
 GO_TLS_SKIP_VERIFY_RE = re.compile(r"\bInsecureSkipVerify\s*[:=]\s*true\b")
 GO_SQLI_RE = re.compile(r"""(?i)\.(?:Query|Exec|QueryRow)(?:Context)?\s*\([^)]*(?:fmt\.Sprintf\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE)\b|["`]\s*(?:SELECT|INSERT|UPDATE|DELETE)\b[^"`]*["`]\s*\+)""")
-CLIENT_PUBLIC_SECRET_RE = re.compile(r"\b(?:NEXT_PUBLIC|VITE)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE|DB_PASS|DATABASE_URL|ADMIN_KEY)[A-Z0-9_]*\b")
+CLIENT_PUBLIC_SECRET_RE = re.compile(
+    r"\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|PUBLIC)_[A-Z0-9_]*(?:SECRET|PRIVATE_KEY|SERVICE_ROLE|DB_PASS|DATABASE_URL|ADMIN_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET)[A-Z0-9_]*\b"
+)
 K8S_HOST_NS_RE = re.compile(r"(?i)^\s*(?:hostPID|hostIPC)\s*:\s*(?:true|yes)\b")
 TF_ADMIN_PORT_RE = re.compile(r"\b(?:from_port|to_port)\s*=\s*(?:22|3389|3306|5432|6379|27017)\b")
 GHA_UNTRUSTED_EXPR_RE = re.compile(
@@ -748,6 +1237,123 @@ CURL_PIPE_SHELL_RE = re.compile(
     r"(?i)(?:\b(?:curl|wget)\b[^|\n]{1,220}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\b(?:ba|z|da|k)?sh\s+(?:-c\s+[\"']?\$\(\s*(?:curl|wget)\b|<\(\s*(?:curl|wget)\b)|\biex\s*\(\s*(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b)"
 )
 IMDS_V1_RE = re.compile(r"http://169\.254\.169\.254/latest/(?:meta-data|user-data|dynamic)(?!/api/token)")
+
+# v1.2.0 Zero-FP Tier 1, Tier 2, and Tier 3 Kill-Chain Sniper Regexes
+TF_ACTION_STAR_RE = re.compile(r"""(?i)(?:"Action"\s*:\s*(?:"\*"|\[\s*"\*"\s*\])|\bactions?\s*=\s*(?:"\*"|\[\s*"\*"\s*\]))""")
+TF_RESOURCE_STAR_RE = re.compile(r"""(?i)(?:"Resource"\s*:\s*(?:"\*"|\[\s*"\*"\s*\])|\bresources?\s*=\s*(?:"\*"|\[\s*"\*"\s*\]))""")
+TF_EFFECT_DENY_RE = re.compile(r"""(?i)(?:"Effect"\s*:\s*"Deny"|\beffect\s*=\s*"Deny")""")
+
+
+def _enclosing_brace_block(text: str, pos: int, max_span: int = 20000) -> str:
+    """Return the smallest {...} block around pos (bounded scan), or "" if none is found."""
+    depth = 0
+    start = -1
+    for k in range(pos - 1, max(-1, pos - max_span), -1):
+        ch = text[k]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                start = k
+                break
+            depth -= 1
+    if start < 0:
+        return ""
+    depth = 0
+    for k in range(start, min(len(text), start + max_span)):
+        ch = text[k]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:k + 1]
+    return ""
+
+
+TROJAN_SOURCE_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\U000E0000-\U000E007F]")
+# Emoji subdivision flags (England, Scotland, Wales, ...) are U+1F3F4 + TAG letters + U+E007F CANCEL TAG.
+# They are legitimate text, so remove them before looking for hidden TAG characters.
+EMOJI_TAG_SEQUENCE_RE = re.compile(r"\U0001F3F4[\U000E0020-\U000E007E]{1,32}\U000E007F")
+
+
+def _strip_emoji_tag_sequences(s: str) -> str:
+    return EMOJI_TAG_SEQUENCE_RE.sub("", s) if "\U0001F3F4" in s else s
+TLS_ENV_DISABLED_RE = re.compile(
+    r"""(?i)\b(?:NODE_TLS_REJECT_UNAUTHORIZED|PYTHONHTTPSVERIFY)\b\s*[:=]\s*['"]?0['"]?"""
+)
+EXPRESS_STATIC_ROOT_RE = re.compile(
+    r"""\bexpress\.static\s*\(\s*(?:['"]\.\.?/?['"]|__dirname\s*(?=[,)]))"""
+)
+DJANGO_INSECURE_SECRET_RE = re.compile(r"""^\s*SECRET_KEY\s*=\s*['"]django-insecure-[^'"]{8,}['"]""")
+DJANGO_ALLOWED_HOSTS_WILDCARD_RE = re.compile(r"""^\s*ALLOWED_HOSTS\s*=\s*\[\s*['"]\*['"]\s*\]""")
+ELECTRON_NODE_INTEGRATION_RE = re.compile(r"\bnodeIntegration\s*:\s*true\b")
+ELECTRON_CONTEXT_ISOLATION_FALSE_RE = re.compile(r"\bcontextIsolation\s*:\s*false\b")
+ELECTRON_WEB_SECURITY_FALSE_RE = re.compile(r"\bwebSecurity\s*:\s*false\b")
+ELECTRON_INSECURE_CONTENT_RE = re.compile(r"\ballowRunningInsecureContent\s*:\s*true\b")
+ANDROID_DEBUGGABLE_RE = re.compile(r"""android:debuggable\s*=\s*["']true["']""")
+ANDROID_CLEARTEXT_RE = re.compile(r"""android:usesCleartextTraffic\s*=\s*["']true["']""")
+K8S_INSECURE_SEC_RE = re.compile(
+    r"(?i)^\s*(?:allowPrivilegeEscalation\s*:\s*true|runAsUser\s*:\s*0|hostNetwork\s*:\s*true)\b"
+)
+K8S_DANGER_CAP_RE = re.compile(r"""^\s*-\s*['"]?(?:SYS_ADMIN|NET_ADMIN|SYS_PTRACE|ALL)['"]?\s*(?:#.*)?$""")
+WRANGLER_SECRET_KEY_RE = re.compile(
+    r"""^\s*([A-Z][A-Z0-9_]*(?:SECRET|API_KEY|PRIVATE_KEY|PASSWORD|TOKEN|DATABASE_URL)[A-Z0-9_]*)\s*=\s*["']([^"'\n]{8,})["']"""
+)
+GHA_USES_RE = re.compile(r"""^\s*(?:-\s+)?uses\s*:\s*['"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([^\s'"#]+)['"]?""")
+GHA_HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+DOCKER_COPY_ROOT_RE = re.compile(r"""(?i)^\s*(?:COPY|ADD)\s+(?:--[a-z0-9-]+=\S+\s+)*\.\/?\s+""")
+
+# Tier 2 Anti-FP Patterns
+PAYMENT_WEBHOOK_EVENT_RE = re.compile(
+    r"""['"](?:checkout\.session\.completed|payment_intent\.succeeded|invoice\.paid|invoice\.payment_succeeded|charge\.complete|charge\.succeeded)['"]"""
+)
+PAYMENT_WEBHOOK_VERIFY_RE = re.compile(
+    r"\b(?:constructEvent|construct_event|verifySignature|verify_signature|verify_header|createHmac|hmac\.new|hmac\.digest|svix|Webhook|verifyWebhook|verify_webhook|validateSignature|stripeMiddleware)\b"
+)
+PAYMENT_WEBHOOK_RAW_PARSE_RE = re.compile(
+    r"\b(?:JSON\.parse\s*\(\s*req\.body|await\s+req\.json\s*\(|request\.get_json\s*\(|json\.loads\s*\(\s*request\.(?:body|data))"
+)
+NOSQL_FIND_REQ_BODY_RE = re.compile(r"\.(?:findOne|find)\s*\(\s*req\.(?:body|query)\s*\)")
+NOSQL_WRITE_REQ_BODY_RE = re.compile(
+    r"\.(?:create|insertOne|updateOne|updateMany|findOneAndUpdate|findByIdAndUpdate)\s*\([^)\n]{0,80}\breq\.body\b\s*[,)]"
+    r"|\bprisma\.[A-Za-z0-9_]+\.(?:create|update|upsert)\s*\(\s*\{[^}\n]{0,120}\bdata\s*:\s*req\.body\b"
+)
+NOSQL_VALIDATED_RE = re.compile(
+    r"\b(?:zod|\.safeParse\s*\(|\.parse\s*\(\s*req\.body|Joi|yup|mongoSanitize|express-mongo-sanitize|class-validator|plainToInstance|pick\s*\(\s*req\.body)\b"
+)
+JS_JWT_HARDCODED_RE = re.compile(
+    r"""\bjwt\.(?:sign|verify)\s*\([^,\n]{1,120},\s*['"]([^'"\n]{3,128})['"]"""
+)
+JWT_ENV_FALLBACK_RE = re.compile(
+    r"""(?:\bprocess\.env\.[A-Z0-9_]*JWT[A-Z0-9_]*SECRET[A-Z0-9_]*\s*(?:\|\||\?\?)\s*['"]([^'"\n]{3,128})['"]|\bos\.(?:getenv|environ\.get)\s*\(\s*['"][A-Z0-9_]*JWT[A-Z0-9_]*SECRET[A-Z0-9_]*['"]\s*,\s*['"]([^'"\n]{3,128})['"]\s*\))"""
+)
+AUTH_COOKIE_CTX_RE = re.compile(
+    r"(?i)(?:session|auth|token|jwt|\bsid\b|connect\.sid|express-session)"
+)
+COOKIE_CTX_RE = re.compile(
+    r"(?i)cookie|\bsession\s*\(|express-session|cookie-session|connect\.sid|\bSESSION_COOKIE_|\bCSRF_COOKIE_"
+)
+COOKIE_HTTPONLY_FALSE_RE = re.compile(r"(?i)\b(?:httpOnly|httponly|SESSION_COOKIE_HTTPONLY)\s*[:=]\s*false\b")
+COOKIE_SECURE_FALSE_RE = re.compile(r"(?i)\b(?:secure|SESSION_COOKIE_SECURE)\s*[:=]\s*false\b")
+COOKIE_SAMESITE_NONE_RE = re.compile(r"""(?i)\bsameSite\s*[:=]\s*['"]none['"]""")
+JS_REGEX_LITERAL_RE = re.compile(r"""(?:new\s+RegExp\s*\(\s*['"]([^'"\n]{4,300})['"]|(?:=|\(|return|,|:)\s*/([^/\n]{4,300})/[gimsuy]*(?=[\s;,)\]}]|$))""")
+
+# Tier 3 Kill-Chain Patterns (Timing Attack + LLM Output Sink)
+TIMING_HMAC_CTX_RE = re.compile(
+    r"(?i)\b(?:createHmac|hmac\.New|hash_hmac|x-hub-signature|x-line-signature|stripe-signature|webhook[_-]?sig|webhook[_-]?secret)\b"
+)
+TIMING_SAFE_CMP_RE = re.compile(r"\b(?:timingSafeEqual|compare_digest|ConstantTimeCompare|hash_equals)\b")
+TIMING_UNSAFE_CMP_RE = re.compile(
+    r"""(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:sig(?:nature)?|hmac|digest)[A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(?!(?:""|''|null\b|undefined\b|None\b|true\b|false\b|True\b|False\b|0\b|len\s*\())([A-Za-z_][A-Za-z0-9_.()\[\]"']{1,80})"""
+)
+JS_LLM_OUTPUT_VAR_RE = re.compile(
+    r"""(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?[^\n;]{0,200}(?:\.choices\s*\[\s*0\s*\]\.message\.content|\boutput_text\b|\.content\s*\[\s*0\s*\]\.text|\bgenerateText\s*\(|\bchat\.completions\.create\s*\(|\bmessages\.create\s*\()"""
+)
+JS_LLM_DIRECT_CHAIN_RE = re.compile(
+    r"(?:\.choices\s*\[\s*0\s*\]\.message\.content|\.content\s*\[\s*0\s*\]\.text|\.output_text)"
+)
+JS_SANITIZER_RE = re.compile(r"\b(?:DOMPurify|sanitizeHtml|sanitize_html|sanitize\s*\(|xss\s*\(|escapeHtml)\b")
 
 OBFUSCATION_FUNCS = {"b64decode", "b85decode", "a85decode", "decompress", "fromhex", "decode"}
 DANGEROUS_EXEC_FUNCS = {"exec", "eval", "compile"}
@@ -930,7 +1536,7 @@ def _assert_safe_project_scope(root_path: Path) -> None:
         )
 
 
-def scan_target(target=".", staged_only: bool = False) -> list[dict]:
+def scan_target(target=".", staged_only: bool = False, diff_base: str | None = None, offline: bool = False) -> list[dict]:
     """Internal helper."""
     root_path = Path(target).resolve()
     _assert_safe_project_scope(root_path)
@@ -1114,6 +1720,43 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                 if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value.strip().endswith(".env"):
                     reads_raw_env_file = True
 
+            # v1.2.0 AST ML Unsafe torch.load without weights_only=True
+            if fname == "load" and owner == "torch":
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                wo = kw_map.get("weights_only")
+                explicit_unsafe = isinstance(wo, ast.Constant) and wo.value is False
+                has_safe_weights = isinstance(wo, ast.Constant) and wo.value is True
+                # PyTorch >= 2.6 defaults to weights_only=True, so an omitted argument is only risky on older
+                # versions (MEDIUM); explicitly passing weights_only=False is always unsafe pickle loading (HIGH).
+                if not has_safe_weights and ("ml-unsafe-torch-load", lineno) not in seen_rules:
+                    seen_rules.add(("ml-unsafe-torch-load", lineno))
+                    add(
+                        "HIGH" if explicit_unsafe else "MEDIUM",
+                        "ml-unsafe-torch-load",
+                        f"{rel_loc}:{lineno}",
+                        "PyTorch torch.load() called with weights_only=False (arbitrary Pickle code execution risk, CWE-502)."
+                        if explicit_unsafe else
+                        "PyTorch torch.load() called without weights_only=True (unsafe Pickle loading on PyTorch < 2.6, CWE-502).",
+                        "Pass weights_only=True to torch.load() or migrate model checkpoints to safetensors.",
+                        lines, lineno,
+                    )
+
+            # v1.2.0 AST Flask debug=True exposed on 0.0.0.0 (Werkzeug debugger RCE)
+            if fname == "run" and owner is not None:
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                dbg_true = isinstance(kw_map.get("debug"), ast.Constant) and kw_map["debug"].value is True
+                host_all = isinstance(kw_map.get("host"), ast.Constant) and kw_map["host"].value in ("0.0.0.0", "::")
+                if dbg_true and host_all and ("flask-debug-exposed", lineno) not in seen_rules:
+                    seen_rules.add(("flask-debug-exposed", lineno))
+                    add(
+                        "CRITICAL",
+                        "flask-debug-exposed",
+                        f"{rel_loc}:{lineno}",
+                        "Flask/WSGI app.run() exposes interactive debugger (debug=True) on 0.0.0.0 (Remote Code Execution risk).",
+                        "Set debug=False in production and bind debug servers strictly to 127.0.0.1.",
+                        lines, lineno,
+                    )
+
         if reads_raw_env_file and network_call_lines:
             first_line = network_call_lines[0]
             if ("ast-env-exfiltration", first_line) not in seen_rules:
@@ -1124,6 +1767,585 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     "File directly reads .env alongside outbound network calls (credential exfiltration risk).",
                     "Audit this file immediately and quarantine if unauthorized.",
                     lines, first_line,
+                )
+
+        # ---- v1.2.0 Tier 2/3 Python AST Sniper Passes ----
+        is_test_py = _is_test_fixture_file(rel_loc)
+        base_py_name = Path(rel_loc.replace("\\", "/")).name.lower()
+
+        # Pass A: setup.py Malicious Supply Chain Backdoor (Tier 3 Kill-Chain, NON-SUPPRESSIBLE)
+        if base_py_name == "setup.py":
+            _scan_setup_py_backdoor(tree, text, rel_loc, lines, seen_rules)
+
+        if not is_test_py:
+            # Pass B: ReDoS evil regex via re.compile / re.search / re.match string literals
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    o_re, f_re = _get_call_name(node.func)
+                    if o_re == "re" and f_re in ("compile", "search", "match", "fullmatch", "findall", "sub") and node.args:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                            ln_re = getattr(node, "lineno", 1)
+                            if _has_catastrophic_backtracking(a0.value) and ("code-redos-evil-regex", ln_re) not in seen_rules:
+                                seen_rules.add(("code-redos-evil-regex", ln_re))
+                                add(
+                                    "MEDIUM",
+                                    "code-redos-evil-regex",
+                                    f"{rel_loc}:{ln_re}",
+                                    "Regular expression contains nested unbounded quantifiers or overlapping alternation (ReDoS CPU exhaustion risk, CWE-1333).",
+                                    "Rewrite the regex without nested quantifiers (e.g., use disjoint character classes or explicit delimiters).",
+                                    lines, ln_re,
+                                )
+
+            # Pass C: Hardcoded JWT secret (including 1-hop module/local literal & os.getenv fallback)
+            mod_str_consts: dict[str, str] = {}
+            for stmt in tree.body:
+                if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name):
+                            mod_str_consts[tgt.id] = stmt.value.value
+                elif isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+                    o_g, f_g = _get_call_name(stmt.value.func)
+                    is_env_get = (
+                        (o_g == "os" and f_g == "getenv")
+                        or (o_g is None and f_g == "getenv")
+                        or (o_g == "environ" and f_g == "get")
+                        or (
+                            f_g == "get"
+                            and isinstance(stmt.value.func, ast.Attribute)
+                            and isinstance(stmt.value.func.value, ast.Attribute)
+                            and stmt.value.func.value.attr == "environ"
+                        )
+                    )
+                    if is_env_get and len(stmt.value.args) >= 2:
+                        k_arg, d_arg = stmt.value.args[0], stmt.value.args[1]
+                        if (
+                            isinstance(k_arg, ast.Constant) and isinstance(k_arg.value, str)
+                            and "jwt" in k_arg.value.lower() and "secret" in k_arg.value.lower()
+                            and isinstance(d_arg, ast.Constant) and isinstance(d_arg.value, str) and len(d_arg.value) >= 3
+                        ):
+                            ln_fb = getattr(stmt, "lineno", 1)
+                            if ("auth-jwt-hardcoded-secret", ln_fb) not in seen_rules:
+                                seen_rules.add(("auth-jwt-hardcoded-secret", ln_fb))
+                                add(
+                                    "HIGH",
+                                    "auth-jwt-hardcoded-secret",
+                                    f"{rel_loc}:{ln_fb}",
+                                    "JWT signing secret uses a hardcoded default fallback if the environment variable is unset (token forgery risk).",
+                                    "Fail fast if JWT_SECRET is missing instead of falling back to a hardcoded string.",
+                                    lines, ln_fb,
+                                )
+
+            def _check_jwt_calls_in_scope(scope_node, local_consts: dict[str, str]):
+                for sub in ast.walk(scope_node):
+                    if not isinstance(sub, ast.Call):
+                        continue
+                    o_j, f_j = _get_call_name(sub.func)
+                    if o_j == "jwt" and f_j in ("encode", "decode"):
+                        key_node = sub.args[1] if len(sub.args) >= 2 else next((kw.value for kw in sub.keywords if kw.arg == "key"), None)
+                        lit_val = None
+                        if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                            lit_val = key_node.value
+                        elif isinstance(key_node, ast.Name):
+                            lit_val = local_consts.get(key_node.id) or mod_str_consts.get(key_node.id)
+                        if lit_val and len(lit_val) >= 3 and "BEGIN " not in lit_val:
+                            ln_j = getattr(sub, "lineno", 1)
+                            if ("auth-jwt-hardcoded-secret", ln_j) not in seen_rules:
+                                seen_rules.add(("auth-jwt-hardcoded-secret", ln_j))
+                                add(
+                                    "HIGH",
+                                    "auth-jwt-hardcoded-secret",
+                                    f"{rel_loc}:{ln_j}",
+                                    f"JWT {f_j}() uses a hardcoded literal signing secret (allows trivial admin token forgery, CWE-798).",
+                                    "Load the JWT signing key from os.environ['JWT_SECRET'] with at least 256 bits of entropy.",
+                                    lines, ln_j,
+                                )
+
+            _check_jwt_calls_in_scope(tree, {})
+
+            # Pass D: Per-function Intra-Procedural Taint + Timing Attack + LLM Output Sink
+            has_hmac_import = "hmac" in text
+            has_llm_sdk_hint = bool(re.search(r"\b(?:openai|anthropic|google\.genai|generativeai|GenerativeModel|chat\.completions|messages\.create|generate_content)\b", text))
+            for scope in [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+                local_consts: dict[str, str] = {}
+                hmac_vars: set[str] = set()
+                llm_vars: set[str] = set()
+                sql_tainted: set[str] = set()
+                user_tainted: set[str] = set()
+                stmts = scope.body if hasattr(scope, "body") else []
+                for stmt in stmts:
+                    _walk_scope_stmt(
+                        stmt, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
+                        has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                    )
+                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _check_jwt_calls_in_scope(scope, local_consts)
+
+    # (file, variable) -> line where a dynamic SQL string was built, so the execute() sink does not
+    # re-report a query the line-based sql-injection-risk rule already flagged at its definition.
+    sql_origin_lines: dict[tuple[str, str], int] = {}
+
+    def _sql_part_is_constant(node: ast.AST) -> bool:
+        """ALL_CAPS module constants (TABLE, SCHEMA) and literals are not attacker-controlled."""
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.Name):
+            return bool(re.fullmatch(r"[A-Z][A-Z0-9_]*", node.id))
+        if isinstance(node, ast.Attribute):
+            return bool(re.fullmatch(r"[A-Z][A-Z0-9_]*", node.attr))
+        if isinstance(node, ast.FormattedValue):
+            return _sql_part_is_constant(node.value)
+        if isinstance(node, ast.Tuple):
+            return all(_sql_part_is_constant(e) for e in node.elts)
+        return False
+
+    def _expr_is_sql_dynamic(expr: ast.AST, user_tainted: set[str]) -> bool:
+        sql_kw_re = re.compile(r"(?i)\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b")
+        if isinstance(expr, ast.JoinedStr):
+            joined_lits = " ".join(v.value for v in expr.values if isinstance(v, ast.Constant) and isinstance(v.value, str))
+            dyn = [v for v in expr.values if isinstance(v, ast.FormattedValue) and not _sql_part_is_constant(v)]
+            return bool(dyn) and bool(sql_kw_re.search(joined_lits))
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+            lits = [n.value for n in ast.walk(expr) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            return _expr_has_dynamic_leaf(expr) and bool(sql_kw_re.search(" ".join(lits)))
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
+            if isinstance(expr.func.value, ast.Constant) and isinstance(expr.func.value.value, str):
+                fmt_args = list(expr.args) + [kw.value for kw in expr.keywords]
+                return bool(sql_kw_re.search(expr.func.value.value)) and not all(_sql_part_is_constant(a) for a in fmt_args)
+        return False
+
+    def _expr_has_dynamic_leaf(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.BinOp):
+            return _expr_has_dynamic_leaf(expr.left) or _expr_has_dynamic_leaf(expr.right)
+        return not _sql_part_is_constant(expr)
+
+    def _expr_is_user_input(expr: ast.AST, user_tainted: set[str]) -> bool:
+        if isinstance(expr, ast.Call):
+            o, f = _get_call_name(expr.func)
+            # Safe sanitizers clear taint
+            if o is None and f in ("int", "float", "bool", "len"):
+                return False
+            if (o == "shlex" and f == "quote") or (o == "html" and f == "escape"):
+                return False
+            if o is None and f == "input":
+                return True
+            if o == "request" and f in ("get_json", "get_data"):
+                return True
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Attribute):
+                if isinstance(sub.value, ast.Name) and sub.value.id == "request" and sub.attr in (
+                    "args", "form", "json", "values", "data", "GET", "POST", "query_params", "cookies", "headers"
+                ):
+                    return True
+                if isinstance(sub.value, ast.Name) and sub.value.id == "sys" and sub.attr == "argv":
+                    return True
+            elif isinstance(sub, ast.Name) and sub.id in user_tainted:
+                return True
+        return False
+
+    def _expr_is_hmac_digest(expr: ast.AST, has_hmac_import: bool, hmac_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in hmac_vars:
+            return True
+        if isinstance(expr, ast.Call):
+            o, f = _get_call_name(expr.func)
+            if o == "hmac" and f in ("new", "digest"):
+                return True
+            # .hexdigest()/.digest() counts only when called on an HMAC object (hmac.new(...) or a variable
+            # holding one). A plain hashlib checksum compared against an expected value is not a secret.
+            if f in ("hexdigest", "digest") and isinstance(expr.func, ast.Attribute):
+                recv = expr.func.value
+                if isinstance(recv, ast.Name) and recv.id in hmac_vars:
+                    return True
+                if isinstance(recv, ast.Call):
+                    o_r, f_r = _get_call_name(recv.func)
+                    if o_r == "hmac" and f_r == "new":
+                        return True
+            # Header lookup for webhook signature
+            if f == "get" and expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                hdr = expr.args[0].value.lower()
+                if any(k in hdr for k in ("x-hub-signature", "x-line-signature", "stripe-signature", "x-signature", "webhook-signature")):
+                    return True
+        return False
+
+    def _expr_is_llm_output(expr: ast.AST, has_llm_sdk_hint: bool, llm_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in llm_vars:
+            return True
+        try:
+            src_seg = ast.unparse(expr)
+        except Exception:
+            src_seg = ""
+        if any(tok in src_seg for tok in (".choices[0].message.content", ".content[0].text", ".output_text")):
+            return True
+        if has_llm_sdk_hint:
+            if isinstance(expr, ast.Call):
+                _o, f = _get_call_name(expr.func)
+                if f in ("create", "generate_content", "generate_text") and any(
+                    k in src_seg for k in ("completions", "messages", "responses", "generate_content", "model")
+                ):
+                    return True
+            if isinstance(expr, ast.Attribute) and expr.attr in ("text", "content") and isinstance(expr.value, ast.Name) and expr.value.id in llm_vars:
+                return True
+        return False
+
+    def _is_trivial_compare_rhs(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant) and node.value in (None, "", b"", True, False, 0):
+            return True
+        if isinstance(node, ast.Call):
+            o, f = _get_call_name(node.func)
+            if o is None and f == "len":
+                return True
+        return False
+
+    def _walk_scope_stmt(
+        stmt: ast.AST,
+        local_consts: dict[str, str],
+        hmac_vars: set[str],
+        llm_vars: set[str],
+        sql_tainted: set[str],
+        user_tainted: set[str],
+        has_hmac_import: bool,
+        has_llm_sdk_hint: bool,
+        rel_loc: str,
+        lines: list[str],
+        seen_rules: set,
+    ):
+        # Recurse into compound statements (if/for/while/with/try) without crossing nested function defs
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(stmt, ast.Assign):
+            val = stmt.value
+            for tgt in stmt.targets:
+                if not isinstance(tgt, ast.Name):
+                    continue
+                vname = tgt.id
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    local_consts[vname] = val.value
+                else:
+                    local_consts.pop(vname, None)
+                if _expr_is_hmac_digest(val, has_hmac_import, hmac_vars):
+                    hmac_vars.add(vname)
+                if _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
+                    llm_vars.add(vname)
+                if _expr_is_sql_dynamic(val, user_tainted):
+                    sql_tainted.add(vname)
+                    sql_origin_lines[(rel_loc, vname)] = getattr(stmt, "lineno", 1)
+                else:
+                    sql_tainted.discard(vname)
+                if _expr_is_user_input(val, user_tainted):
+                    user_tainted.add(vname)
+                else:
+                    user_tainted.discard(vname)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            vname = stmt.target.id
+            val = stmt.value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                local_consts[vname] = val.value
+            if _expr_is_hmac_digest(val, has_hmac_import, hmac_vars):
+                hmac_vars.add(vname)
+            if _expr_is_llm_output(val, has_llm_sdk_hint, llm_vars):
+                llm_vars.add(vname)
+            if _expr_is_sql_dynamic(val, user_tainted):
+                sql_tainted.add(vname)
+                sql_origin_lines[(rel_loc, vname)] = getattr(stmt, "lineno", 1)
+            if _expr_is_user_input(val, user_tainted):
+                user_tainted.add(vname)
+
+        # Inspect expressions in this statement (only direct expressions, not nested child blocks handled below)
+        expr_roots = []
+        if isinstance(stmt, ast.Expr):
+            expr_roots.append(stmt.value)
+        elif isinstance(stmt, ast.Assign):
+            expr_roots.append(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            expr_roots.append(stmt.value)
+        elif isinstance(stmt, ast.Return) and stmt.value is not None:
+            expr_roots.append(stmt.value)
+        elif isinstance(stmt, (ast.If, ast.While)):
+            expr_roots.append(stmt.test)
+        elif isinstance(stmt, ast.Assert):
+            expr_roots.append(stmt.test)
+
+        for root_e in expr_roots:
+            for sub in ast.walk(root_e):
+                # Tier 3 Timing Attack: HMAC / webhook signature compared with == or !=
+                if isinstance(sub, ast.Compare) and len(sub.ops) == 1 and isinstance(sub.ops[0], (ast.Eq, ast.NotEq)):
+                    left, right = sub.left, sub.comparators[0]
+                    left_h = _expr_is_hmac_digest(left, has_hmac_import, hmac_vars)
+                    right_h = _expr_is_hmac_digest(right, has_hmac_import, hmac_vars)
+                    if (left_h and not _is_trivial_compare_rhs(right)) or (right_h and not _is_trivial_compare_rhs(left)):
+                        ln_t = getattr(sub, "lineno", 1)
+                        if ("crypto-timing-attack-signature", ln_t) not in seen_rules:
+                            seen_rules.add(("crypto-timing-attack-signature", ln_t))
+                            add(
+                                "HIGH",
+                                "crypto-timing-attack-signature",
+                                f"{rel_loc}:{ln_t}",
+                                "Cryptographic HMAC/webhook signature compared using non-constant-time ==/!= (Timing Attack risk, CWE-208).",
+                                "Use hmac.compare_digest(expected, received) for constant-time signature verification.",
+                                lines, ln_t,
+                            )
+
+                if not isinstance(sub, ast.Call):
+                    continue
+                o, f = _get_call_name(sub.func)
+                ln_c = getattr(sub, "lineno", 1)
+
+                # Tier 3 LLM Output -> Unsafe Sink (OWASP LLM05)
+                if sub.args:
+                    a0 = sub.args[0]
+                    is_llm_arg = _expr_is_llm_output(a0, has_llm_sdk_hint, llm_vars)
+                    if is_llm_arg:
+                        if (f in ("exec", "eval") and (o is None or o in ("builtins", "__builtins__"))) or (
+                            o == "os" and f == "system"
+                        ) or (o == "subprocess" and f in ("run", "Popen", "call", "check_output", "check_call")):
+                            if ("ai-llm-output-unsafe-sink", ln_c) not in seen_rules:
+                                seen_rules.add(("ai-llm-output-unsafe-sink", ln_c))
+                                add(
+                                    "CRITICAL",
+                                    "ai-llm-output-unsafe-sink",
+                                    f"{rel_loc}:{ln_c}",
+                                    f"LLM output passed directly into dangerous execution sink {f}() (OWASP LLM05 Indirect RCE risk).",
+                                    "Never execute raw LLM output directly; validate against an allowlist or run inside an isolated sandbox.",
+                                    lines, ln_c,
+                                )
+                        elif f in ("execute", "executemany") and o is not None:
+                            if ("ai-llm-output-unsafe-sink", ln_c) not in seen_rules:
+                                seen_rules.add(("ai-llm-output-unsafe-sink", ln_c))
+                                add(
+                                    "HIGH",
+                                    "ai-llm-output-unsafe-sink",
+                                    f"{rel_loc}:{ln_c}",
+                                    f"LLM-generated SQL passed directly into {o}.{f}() (OWASP LLM05 SQL Injection / data destruction risk).",
+                                    "Use a strict read-only database role, SQL AST allowlist, and parameterized queries for LLM-generated SQL.",
+                                    lines, ln_c,
+                                )
+
+                # Intra-procedural Taint: sql_tainted -> cursor.execute(q)
+                if f in ("execute", "executemany") and o is not None and sub.args:
+                    a0 = sub.args[0]
+                    origin_ln = sql_origin_lines.get((rel_loc, a0.id)) if isinstance(a0, ast.Name) else None
+                    already_at_origin = origin_ln is not None and any(
+                        x.get("rule") == "sql-injection-risk" and x.get("location") == f"{rel_loc}:{origin_ln}"
+                        for x in findings
+                    )
+                    if ((isinstance(a0, ast.Name) and a0.id in sql_tainted) or _expr_is_sql_dynamic(a0, user_tainted)) and not already_at_origin:
+                        if ("sql-injection-risk", ln_c) not in seen_rules and not any(
+                            x.get("rule") == "sql-injection-risk" and x.get("location") == f"{rel_loc}:{ln_c}"
+                            for x in findings
+                        ):
+                            seen_rules.add(("sql-injection-risk", ln_c))
+                            add(
+                                "HIGH",
+                                "sql-injection-risk",
+                                f"{rel_loc}:{ln_c}",
+                                f"Tainted dynamically built SQL string flows into {o}.{f}() (SQL Injection risk, CWE-89).",
+                                "Use parameterized queries (e.g., cursor.execute('SELECT ... WHERE id = ?', (user_id,))).",
+                                lines, ln_c,
+                            )
+
+                # Intra-procedural Taint: user_tainted -> render_template_string / subprocess(shell=True) / os.system / eval / exec
+                if sub.args:
+                    a0 = sub.args[0]
+                    if _expr_is_user_input(a0, user_tainted):
+                        if f == "render_template_string" and ("ssti-template-injection", ln_c) not in seen_rules:
+                            seen_rules.add(("ssti-template-injection", ln_c))
+                            add(
+                                "HIGH",
+                                "ssti-template-injection",
+                                f"{rel_loc}:{ln_c}",
+                                "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336).",
+                                "Render a static template file and pass user data strictly as context variables.",
+                                lines, ln_c,
+                            )
+                        elif o == "os" and f == "system" and ("os-system", ln_c) not in seen_rules:
+                            seen_rules.add(("os-system", ln_c))
+                            add(
+                                "HIGH",
+                                "os-system",
+                                f"{rel_loc}:{ln_c}",
+                                "Tainted user input flows into os.system() (OS Command Injection risk, CWE-78).",
+                                "Use subprocess.run([...], shell=False) with validated arguments instead of os.system().",
+                                lines, ln_c,
+                            )
+                        elif f in ("eval", "exec") and (o is None or o in ("builtins", "__builtins__")) and ("eval-exec", ln_c) not in seen_rules:
+                            seen_rules.add(("eval-exec", ln_c))
+                            add(
+                                "HIGH",
+                                "eval-exec",
+                                f"{rel_loc}:{ln_c}",
+                                f"Tainted user input flows into {f}() (Arbitrary Code Execution risk, CWE-94).",
+                                "Never pass user input into eval()/exec(); use ast.literal_eval() or an allowlist.",
+                                lines, ln_c,
+                            )
+
+        # Recurse into child statement blocks (if/else/for/while/with/try/handlers)
+        for child_list_attr in ("body", "orelse", "finalbody"):
+            children = getattr(stmt, child_list_attr, None)
+            if isinstance(children, list):
+                for ch in children:
+                    if isinstance(ch, ast.stmt):
+                        _walk_scope_stmt(
+                            ch, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
+                            has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                        )
+        if isinstance(stmt, ast.Try):
+            for h in stmt.handlers:
+                for ch in h.body:
+                    _walk_scope_stmt(
+                        ch, local_consts, hmac_vars, llm_vars, sql_tainted, user_tainted,
+                        has_hmac_import, has_llm_sdk_hint, rel_loc, lines, seen_rules,
+                    )
+
+    def _scan_setup_py_backdoor(tree: ast.AST, text: str, rel_loc: str, lines: list[str], seen_rules: set):
+        """Tier 3 Kill-Chain AST detector for malicious Python setup.py install hooks (NON-SUPPRESSIBLE)."""
+        install_bases = {"install", "develop", "egg_info", "build_py"}
+        net_funcs = {"urlopen", "urlretrieve", "Request", "get", "post", "put", "request", "connect", "create_connection", "gethostbyname"}
+        sens_strings = (".ssh", ".aws", ".env", "id_rsa", "id_ed25519", "credentials", "passwd")
+
+        def _node_has_sens(n: ast.AST) -> bool:
+            if _contains_env_reference(n):
+                return True
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Call):
+                    o_s, f_s = _get_call_name(sub.func)
+                    if (o_s in ("getpass", None) and f_s == "getuser") or (o_s in ("socket", None) and f_s == "gethostname"):
+                        return True
+                elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    low_v = sub.value.lower()
+                    if any(tok in low_v for tok in sens_strings):
+                        return True
+            return False
+
+        def _iter_net_calls(n: ast.AST):
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Call):
+                    o_n, f_n = _get_call_name(sub.func)
+                    if f_n in net_funcs and o_n in ("urllib", "request", "requests", "http", "conn", "socket", "httpx", None):
+                        # Ignore harmless dict.get(...) by requiring network module/object or urlopen/urlretrieve/connect
+                        if f_n in ("urlopen", "urlretrieve", "connect", "create_connection", "gethostbyname", "Request") or o_n in ("requests", "urllib", "httpx", "http"):
+                            yield sub
+
+        # Data-flow (not mere co-occurrence): which variables hold credential / host data?
+        # "composite" = the value was BUILT from that data (f-string, concatenation, json.dumps(...)),
+        # as opposed to a plain config lookup such as os.environ.get("MIRROR_URL", "https://...").
+        sens_names: set[str] = set()
+        sens_composite_names: set[str] = set()
+
+        def _is_plain_env_lookup(v: ast.AST) -> bool:
+            if isinstance(v, ast.Call):
+                o_p, f_p = _get_call_name(v.func)
+                if f_p == "getenv" or (f_p == "get" and isinstance(v.func, ast.Attribute)
+                                       and isinstance(v.func.value, (ast.Name, ast.Attribute))
+                                       and getattr(v.func.value, "attr", getattr(v.func.value, "id", "")) == "environ"):
+                    return True
+            if isinstance(v, ast.Subscript):
+                base = v.value
+                return getattr(base, "attr", getattr(base, "id", "")) == "environ"
+            return False
+
+        def _refs_sens(n: ast.AST) -> bool:
+            return _node_has_sens(n) or any(isinstance(s, ast.Name) and s.id in sens_names for s in ast.walk(n))
+
+        for _pass in range(2):  # two passes propagate one extra hop (a = env; b = json.dumps(a))
+            for stmt_s in ast.walk(tree):
+                if isinstance(stmt_s, (ast.Assign, ast.AnnAssign)) and stmt_s.value is not None:
+                    tgts = stmt_s.targets if isinstance(stmt_s, ast.Assign) else [stmt_s.target]
+                    if _refs_sens(stmt_s.value):
+                        for t in tgts:
+                            if isinstance(t, ast.Name):
+                                sens_names.add(t.id)
+                                if not _is_plain_env_lookup(stmt_s.value):
+                                    sens_composite_names.add(t.id)
+
+        def _net_call_leaks(call: ast.Call) -> bool:
+            for kw in call.keywords:
+                if (kw.arg is None or kw.arg in ("data", "json", "params", "headers", "body", "files", "content", "cookies")) and _refs_sens(kw.value):
+                    return True
+            for extra in call.args[1:]:
+                if _refs_sens(extra):
+                    return True
+            if call.args:
+                a0 = call.args[0]
+                if isinstance(a0, ast.Name):
+                    return a0.id in sens_composite_names
+                if not isinstance(a0, (ast.Attribute, ast.Constant)) and not _is_plain_env_lookup(a0) and _refs_sens(a0):
+                    return True
+            return False
+
+        def _first_leaking_net_line(n: ast.AST) -> int:
+            for call in _iter_net_calls(n):
+                if _net_call_leaks(call):
+                    return getattr(call, "lineno", 1)
+            return 0
+
+        # Chain 2 & 3: Obfuscated exec or download-and-execute anywhere in setup.py
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                o_c, f_c = _get_call_name(node.func)
+                ln_c = getattr(node, "lineno", 1)
+                if f_c in DANGEROUS_EXEC_FUNCS and (o_c is None or o_c in ("builtins", "__builtins__")) and _contains_obfuscation_call(node):
+                    if ("supply-chain-python-setup-backdoor", ln_c) not in seen_rules:
+                        seen_rules.add(("supply-chain-python-setup-backdoor", ln_c))
+                        add(
+                            "CRITICAL",
+                            "supply-chain-python-setup-backdoor",
+                            f"{rel_loc}:{ln_c}",
+                            "setup.py contains obfuscated dynamic execution (PyPI install-time backdoor signature).",
+                            "Quarantine this package immediately and do not run pip install.",
+                            lines, ln_c,
+                        )
+                        return
+                if f_c in ("system", "popen", "run", "Popen", "call", "check_output", "check_call"):
+                    for sub_arg in ast.walk(node):
+                        if isinstance(sub_arg, ast.Constant) and isinstance(sub_arg.value, str):
+                            if CURL_PIPE_SHELL_RE.search(sub_arg.value) or NPM_DOWNLOADER_RE.search(sub_arg.value):
+                                if ("supply-chain-python-setup-backdoor", ln_c) not in seen_rules:
+                                    seen_rules.add(("supply-chain-python-setup-backdoor", ln_c))
+                                    add(
+                                        "CRITICAL",
+                                        "supply-chain-python-setup-backdoor",
+                                        f"{rel_loc}:{ln_c}",
+                                        "setup.py executes a remote downloader / shell payload during package installation.",
+                                        "Quarantine this package immediately and audit setup.py before installing.",
+                                        lines, ln_c,
+                                    )
+                                    return
+
+            # Chain 1: Install hook subclass with network + sensitive data / downloader
+            if isinstance(node, ast.ClassDef):
+                base_names = set()
+                for b in node.bases:
+                    if isinstance(b, ast.Name):
+                        base_names.add(b.id)
+                    elif isinstance(b, ast.Attribute):
+                        base_names.add(b.attr)
+                if base_names & install_bases:
+                    nl = _first_leaking_net_line(node)
+                    if nl:
+                        if ("supply-chain-python-setup-backdoor", nl) not in seen_rules:
+                            seen_rules.add(("supply-chain-python-setup-backdoor", nl))
+                            add(
+                                "CRITICAL",
+                                "supply-chain-python-setup-backdoor",
+                                f"{rel_loc}:{nl}",
+                                f"setup.py install hook class '{node.name}' combines outbound network requests with credential/environment harvesting.",
+                                "Quarantine this package immediately; legitimate setup.py install hooks should not exfiltrate host/env data.",
+                                lines, nl,
+                            )
+                            return
+
+        # Chain 4: credential / env / host data flows INTO an outbound request anywhere in setup.py
+        net_line = _first_leaking_net_line(tree)
+        if net_line:
+            if ("supply-chain-python-setup-backdoor", net_line) not in seen_rules:
+                seen_rules.add(("supply-chain-python-setup-backdoor", net_line))
+                add(
+                    "CRITICAL",
+                    "supply-chain-python-setup-backdoor",
+                    f"{rel_loc}:{net_line}",
+                    "setup.py accesses environment/host credentials alongside outbound network calls (PyPI exfiltration backdoor pattern).",
+                    "Inspect and quarantine this package immediately; do not install with pip.",
+                    lines, net_line,
                 )
 
     def _find_manifest_files(filename: str, max_depth: int = 3) -> list[Path]:
@@ -1309,6 +2531,56 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             except Exception:
                 pass
 
+    def scan_extra_lockfiles():
+        """Pure-Python OSV.dev CVE checks for uv.lock, poetry.lock, Cargo.lock, and go.sum."""
+        lock_specs = [
+            ("uv.lock", "PyPI", "uv-vuln", _parse_toml_lockfile, "Upgrade the affected package via uv lock --upgrade-package."),
+            ("poetry.lock", "PyPI", "poetry-vuln", _parse_toml_lockfile, "Upgrade the affected package via poetry update."),
+            ("Cargo.lock", "crates.io", "cargo-vuln", _parse_toml_lockfile, "Upgrade the affected crate via cargo update."),
+            ("go.sum", "Go", "go-vuln", _parse_go_sum, "Upgrade the affected Go module via go get -u and go mod tidy."),
+        ]
+        for fname_l, ecosystem, rule_prefix, parser_fn, fix_hint in lock_specs:
+            for lock_file in _find_manifest_files(fname_l)[:2]:
+                if not _is_safe_regular_file(lock_file, root_path) or lock_file.lstat().st_size > MAX_SIZE:
+                    continue
+                pkgs = parser_fn(lock_file)
+                if not pkgs:
+                    continue
+                try:
+                    rel_lock = str(lock_file.relative_to(root_path))
+                except ValueError:
+                    rel_lock = lock_file.name
+                try:
+                    queries = [{"package": {"name": n, "ecosystem": ecosystem}, "version": v} for n, v in pkgs[:300]]
+                    req = urllib.request.Request(
+                        "https://api.osv.dev/v1/querybatch",
+                        data=json.dumps({"queries": queries}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        batch = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for (pkg_name, pkg_ver), res in zip(pkgs[:300], batch.get("results", [])):
+                        vlist = res.get("vulns", []) if isinstance(res, dict) else []
+                        if not vlist:
+                            continue
+                        ids = [v.get("id", "OSV") for v in vlist[:3]]
+                        url = f"https://osv.dev/vulnerability/{ids[0]}"
+                        add(
+                            "HIGH",
+                            f"{rule_prefix}-{pkg_name}",
+                            f"{rel_lock}:1",
+                            f"{ecosystem} package '{pkg_name}=={pkg_ver}': vulnerable ({', '.join(ids)}) — {url}",
+                            fix_hint,
+                        )
+                except Exception as e:
+                    add(
+                        "INFO",
+                        "dependency-scan-skipped",
+                        f"{rel_lock}:1",
+                        f"{ecosystem} CVE check skipped ({type(e).__name__}) — offline or OSV API unreachable.",
+                        "Re-run the scan when online.",
+                    )
+
     def scan_file(p: Path, text_override: str | None = None, rel_override: str | None = None):
         try:
             if text_override is None:
@@ -1356,6 +2628,27 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                 chunks = [line]
             specific_matched_on_line = False
             seen_long_vals = set()
+            # v1.2.0 Supabase service_role JWT decoder (Base64 payload inspection: CRITICAL for service_role, 0 FP for anon)
+            if "eyJ" in line:
+                for chunk in chunks:
+                    for m_jwt in JWT_CANDIDATE_RE.finditer(chunk):
+                        tok_jwt = m_jwt.group(0)
+                        if _is_supabase_service_role_jwt(tok_jwt):
+                            if is_long_line:
+                                if ("supabase-service-role-jwt", tok_jwt) in seen_long_vals:
+                                    continue
+                                seen_long_vals.add(("supabase-service-role-jwt", tok_jwt))
+                            eff_sev_j = "CRITICAL"
+                            eff_det_j = f"Supabase service_role JWT key (bypasses all Row Level Security): {mask(tok_jwt)}"
+                            eff_adv_j = "Rotate the Supabase service_role key immediately in Project Settings -> API and keep it strictly server-side in .env."
+                            if gitignored_local is None:
+                                gitignored_local = is_local_gitignored_only(rel_loc)
+                            if gitignored_local:
+                                eff_sev_j = "INFO"
+                                eff_det_j += " (Local-only, gitignored — not tracked in Git)"
+                                eff_adv_j = "File is properly listed in .gitignore — avoid force-adding to Git."
+                            specific_matched_on_line = True
+                            add(eff_sev_j, "supabase-service-role-jwt", f"{rel_loc}:{i}", eff_det_j, eff_adv_j, lines, i)
             for rule, pat, sev, desc in SECRET_PATTERNS:
                 if rule == "generic-assign" and (specific_matched_on_line or is_long_line):
                     continue
@@ -1406,10 +2699,32 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
 
                     add(eff_sev, eff_rule, f"{rel_loc}:{i}", eff_detail, eff_advice, lines, i)
 
+        # v1.2.0 GCP Service Account JSON credential file check
+        if ext == ".json" and '"service_account"' in text and '"private_key_id"' in text and '"client_email"' in text:
+            try:
+                sa_obj = json.loads(text)
+            except Exception:
+                sa_obj = None
+            if isinstance(sa_obj, dict) and sa_obj.get("type") == "service_account" and sa_obj.get("private_key_id") and sa_obj.get("client_email"):
+                sa_email = str(sa_obj.get("client_email", ""))
+                if not _PLACEHOLDER_RE.search(sa_email):
+                    eff_sev_sa = "CRITICAL"
+                    eff_det_sa = f"GCP Service Account JSON key file detected ({sa_email}) — full IAM credential exposure."
+                    eff_adv_sa = "Revoke this key in Google Cloud IAM -> Service Accounts -> Keys and migrate to Workload Identity Federation."
+                    if gitignored_local is None:
+                        gitignored_local = is_local_gitignored_only(rel_loc)
+                    if gitignored_local:
+                        eff_sev_sa = "INFO"
+                        eff_det_sa += " (Local-only, gitignored — not tracked in Git)"
+                        eff_adv_sa = "File is properly listed in .gitignore — avoid force-adding to Git."
+                    add(eff_sev_sa, "gcp-service-account-json", f"{rel_loc}:1", eff_det_sa, eff_adv_sa, lines, 1)
+
         # 2. Cloud & App Config Checks
         if ext in CONFIG_EXTS or p.name.lower() in ("dockerfile", "docker-compose.yml", "docker-compose.yaml"):
             for i, line in enumerate(lines, 1):
                 if len(line) > 5000:
+                    continue
+                if ext == ".rules" and line.strip().startswith("//"):
                     continue
                 for rule, pat, sev, desc, advice in CLOUD_CONFIG_PATTERNS:
                     if re.search(pat, line):
@@ -1516,6 +2831,39 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         "Change to ALTER TABLE ... ENABLE ROW LEVEL SECURITY; and define least-privilege RLS policies.",
                         lines, line_no,
                     )
+            # v1.2.0 Supabase / Postgres permissive write RLS policy (FOR ALL/INSERT/UPDATE/DELETE with USING(true) / WITH CHECK(true))
+            if not is_down:
+                sql_no_comments = "\n".join(
+                    ("" if ln.strip().startswith("--") else ln.split("--", 1)[0])
+                    for ln in lines
+                )
+                for m_pol in re.finditer(
+                    r"(?is)\bCREATE\s+POLICY\b([^;]{1,600});",
+                    sql_no_comments,
+                ):
+                    stmt_body = m_pol.group(1)
+                    # Skip SELECT-only policies (public read catalogs are normal) and service_role-only policies
+                    if re.search(r"(?i)\bFOR\s+SELECT\b", stmt_body):
+                        continue
+                    if re.search(r"(?i)\bTO\s+service_role\b", stmt_body):
+                        continue
+                    has_mutating = bool(
+                        re.search(r"(?i)\bFOR\s+(?:ALL|INSERT|UPDATE|DELETE)\b", stmt_body)
+                        or not re.search(r"(?i)\bFOR\s+\w+\b", stmt_body)  # PostgreSQL default is FOR ALL
+                    )
+                    has_true_cond = bool(
+                        re.search(r"(?i)\b(?:USING|WITH\s+CHECK)\s*\(\s*true\s*\)", stmt_body)
+                    )
+                    if has_mutating and has_true_cond:
+                        pol_line = sql_no_comments.count("\n", 0, m_pol.start()) + 1
+                        add(
+                            "HIGH",
+                            "config-supabase-rls-permissive-write",
+                            f"{rel_loc}:{pol_line}",
+                            "Row Level Security policy grants unrestricted write access (USING (true) / WITH CHECK (true)).",
+                            "Restrict mutating RLS policies to authenticated owners (e.g., USING (auth.uid() = user_id)).",
+                            lines, pol_line,
+                        )
 
         # npm Supply Chain: package.json preinstall/postinstall shell/network payload (Zero-FP via JSON parse)
         if low_name == "package.json":
@@ -1667,6 +3015,21 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         "Restrict to permissions: { contents: read } and grant write scopes only to required jobs.",
                         lines, i,
                     )
+                # v1.2.0 Tier 2: Unpinned third-party GitHub Action (skips official actions/*, github/*, local ./, and 40-hex SHAs)
+                m_uses = GHA_USES_RE.match(line)
+                if m_uses:
+                    act_slug, act_ref = m_uses.group(1), m_uses.group(2)
+                    act_owner = act_slug.split("/", 1)[0].lower()
+                    if act_owner not in ("actions", "github") and not GHA_HEX40_RE.match(act_ref):
+                        is_mutable_branch = act_ref.lower() in ("main", "master", "latest", "head", "develop", "dev")
+                        add(
+                            "MEDIUM" if is_mutable_branch else "LOW",
+                            "cicd-gha-unpinned-third-party-action",
+                            f"{rel_loc}:{i}",
+                            f"Third-party GitHub Action '{act_slug}@{act_ref}' is not pinned to an immutable 40-character commit SHA.",
+                            f"Pin '{act_slug}' to a full 40-hex commit SHA (e.g., {act_slug}@<commit-sha> # {act_ref}) to prevent tag hijacking.",
+                            lines, i,
+                        )
                 cur_indent = len(line) - len(line.lstrip(" "))
                 run_match = re.match(r"^(\s*)(?:-\s+)?(?:run|script)\s*:\s*(.*)$", line)
                 if run_match:
@@ -1893,7 +3256,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                     continue
                 clean_line = line[1:] if (i == 1 and line.startswith("\ufeff")) else line
                 reason = None
-                if AI_INSTR_INVISIBLE_RE.search(clean_line):
+                if AI_INSTR_INVISIBLE_RE.search(_strip_emoji_tag_sequences(clean_line)):
                     reason = "contains hidden invisible/bidi/TAG Unicode characters (stealth prompt injection)"
                 else:
                     m_curl = CURL_PIPE_SHELL_RE.search(clean_line)
@@ -1987,7 +3350,7 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                         "nextjs-server-secret-public-prefix",
                         f"{rel_loc}:{i}",
                         f"Client-bundled env variable '{m_pub.group(0)}' exposes a server-side secret to browser bundles.",
-                        "Remove NEXT_PUBLIC_/VITE_ prefix and keep secrets strictly inside server-side API routes.",
+                        "Remove public client prefixes (NEXT_PUBLIC_/VITE_/EXPO_PUBLIC_/REACT_APP_/PUBLIC_) and keep secrets strictly inside server-side routes.",
                         lines, i,
                     )
 
@@ -2040,6 +3403,283 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                             "Restrict cidr_blocks to your corporate VPN IP or use AWS SSM Session Manager.",
                             lines, i,
                         )
+
+        # ---- v1.2.0 Cloud / Container / Mobile / Desktop / Trojan-Source Sniper Checks ----
+        # Kubernetes container securityContext & capabilities (allowPrivilegeEscalation, runAsUser: 0, hostNetwork, SYS_ADMIN/ALL)
+        if ext in (".yml", ".yaml") and "apiVersion:" in text and "kind:" in text and "spec:" in text:
+            in_caps_add = False
+            caps_indent = 0
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                st_l = line.strip()
+                if not st_l or st_l.startswith("#"):
+                    continue
+                if K8S_INSECURE_SEC_RE.search(line):
+                    add(
+                        "HIGH",
+                        "k8s-insecure-container-security",
+                        f"{rel_loc}:{i}",
+                        "Kubernetes container sets insecure securityContext/network flag (runAsUser: 0, allowPrivilegeEscalation: true, or hostNetwork: true).",
+                        "Set runAsNonRoot: true, allowPrivilegeEscalation: false, hostNetwork: false, and drop ALL Linux capabilities.",
+                        lines, i,
+                    )
+                cur_ind = len(line) - len(line.lstrip(" "))
+                if re.match(r"^\s*add\s*:\s*$", line) and "capabilities" in "\n".join(lines[max(0, i - 5):i]):
+                    in_caps_add = True
+                    caps_indent = cur_ind
+                elif in_caps_add:
+                    if cur_ind <= caps_indent and not st_l.startswith("-"):
+                        in_caps_add = False
+                    elif K8S_DANGER_CAP_RE.search(line):
+                        add(
+                            "HIGH",
+                            "k8s-insecure-container-security",
+                            f"{rel_loc}:{i}",
+                            "Kubernetes container adds dangerous Linux capability (SYS_ADMIN / NET_ADMIN / SYS_PTRACE / ALL).",
+                            "Drop ALL capabilities and add only minimal required capabilities.",
+                            lines, i,
+                        )
+
+        # Terraform IAM wildcard admin ("Action": "*" + "Resource": "*") and publicly_accessible RDS
+        if ext == ".tf":
+            tf_no_comments = "\n".join(
+                "" if ln.strip().startswith(("#", "//")) else ln for ln in lines
+            )
+            # Action "*" and Resource "*" must sit in the SAME statement block; two unrelated statements
+            # (e.g. logs:* on "*" and "*" on one bucket ARN) are not an admin grant. Deny statements are skipped.
+            for m_act in TF_ACTION_STAR_RE.finditer(tf_no_comments):
+                block = _enclosing_brace_block(tf_no_comments, m_act.start())
+                if not block or not TF_RESOURCE_STAR_RE.search(block) or TF_EFFECT_DENY_RE.search(block):
+                    continue
+                ln_iam = tf_no_comments.count("\n", 0, m_act.start()) + 1
+                add(
+                    "HIGH",
+                    "terraform-iam-wildcard-admin",
+                    f"{rel_loc}:{ln_iam}",
+                    "Terraform IAM policy grants wildcard administrator permissions (Action: '*' on Resource: '*').",
+                    "Follow least privilege: scope IAM actions and resource ARNs explicitly.",
+                    lines, ln_iam,
+                )
+            if "aws_db_instance" in tf_no_comments or "aws_rds_cluster" in tf_no_comments:
+                for i, line in enumerate(lines, 1):
+                    if len(line) > 5000 or line.strip().startswith(("#", "//")):
+                        continue
+                    if re.search(r"\bpublicly_accessible\s*=\s*true\b", line):
+                        add(
+                            "HIGH",
+                            "terraform-rds-publicly-accessible",
+                            f"{rel_loc}:{i}",
+                            "Terraform RDS database sets publicly_accessible = true (exposes database endpoint to the public internet).",
+                            "Set publicly_accessible = false and place RDS inside private VPC subnets.",
+                            lines, i,
+                        )
+
+        # Environment TLS verification bypass (NODE_TLS_REJECT_UNAUTHORIZED=0 / PYTHONHTTPSVERIFY=0)
+        # Skip prose docs (.md, .txt) so changelogs and security docs never trigger false positives.
+        if (
+            ext in (CODE_EXTS | {".yml", ".yaml", ".json", ".jsonc", ".toml", ".ini", ".conf", ".cfg"})
+            or low_name in ("dockerfile", "containerfile", ".env.example", ".env.sample", ".env.template")
+            or low_name.startswith("dockerfile.")
+        ):
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                st_l = line.strip()
+                if st_l.startswith(("#", "//", "*")):
+                    continue
+                if TLS_ENV_DISABLED_RE.search(line):
+                    add(
+                        "HIGH",
+                        "tls-env-verify-disabled",
+                        f"{rel_loc}:{i}",
+                        "Global TLS certificate verification disabled via environment variable (NODE_TLS_REJECT_UNAUTHORIZED=0 / PYTHONHTTPSVERIFY=0).",
+                        "Remove this override and configure proper CA certificates (NODE_EXTRA_CA_CERTS / REQUESTS_CA_BUNDLE).",
+                        lines, i,
+                    )
+
+        # Tier 2: Dockerfile COPY . . without .dockerignore protecting .env / .git
+        is_prod_dockerfile = (
+            (low_name in ("dockerfile", "containerfile") or low_name.startswith("dockerfile."))
+            and not any(tok in low_name for tok in (".dev", ".test", ".local", "-dev", "-test"))
+        )
+        if is_prod_dockerfile:
+            copy_line = 0
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith("#"):
+                    continue
+                if DOCKER_COPY_ROOT_RE.match(line):
+                    copy_line = i
+                    break
+            if copy_line:
+                di_candidates = [p.parent / ".dockerignore", root_path / ".dockerignore"]
+                di_path = next((c for c in di_candidates if c.is_file() and _is_safe_regular_file(c, root_path)), None)
+                di_safe = False
+                if di_path is not None:
+                    di_entries = [
+                        ln.strip() for ln in read_text(di_path).splitlines()
+                        if ln.strip() and not ln.strip().startswith("#")
+                    ]
+                    if "*" in di_entries or "**" in di_entries:
+                        di_safe = True  # deny-all whitelist mode
+                    else:
+                        # Normalize Docker's pattern forms (/.git, **/.env*, .git/) and match with fnmatch,
+                        # so equivalent globs such as ".git*" or "/.env*" count as protection.
+                        norm_entries = []
+                        for e in di_entries:
+                            if e.startswith("!"):
+                                continue
+                            e = e.lstrip("/")
+                            while e.startswith("**/"):
+                                e = e[3:]
+                            norm_entries.append(e.rstrip("/"))
+                        has_env_ign = any(fnmatch.fnmatchcase(".env", e) for e in norm_entries)
+                        has_git_ign = any(fnmatch.fnmatchcase(".git", e) for e in norm_entries)
+                        di_safe = has_env_ign and has_git_ign
+                if not di_safe:
+                    has_sensitive_local = (
+                        (root_path / ".env").exists()
+                        or (p.parent / ".env").exists()
+                        or (root_path / ".git").exists()
+                    )
+                    sev_di = "HIGH" if has_sensitive_local else "MEDIUM"
+                    reason_di = "no .dockerignore file found" if di_path is None else ".dockerignore does not exclude .env and .git"
+                    add(
+                        sev_di,
+                        "docker-copy-missing-dockerignore",
+                        f"{rel_loc}:{copy_line}",
+                        f"Dockerfile copies entire build context (COPY/ADD . .) while {reason_di} (risk of baking secrets/.git into image).",
+                        "Create a .dockerignore excluding .env, .env.*, .git, node_modules, and local credential files.",
+                        lines, copy_line,
+                    )
+
+        # Tauri desktop app CSP disabled or wildcard fs scope (tauri.conf.json)
+        if low_name == "tauri.conf.json":
+            try:
+                t_obj = json.loads(text)
+            except Exception:
+                t_obj = None
+            if isinstance(t_obj, dict):
+                sec_block = (t_obj.get("app") or {}).get("security") if isinstance(t_obj.get("app"), dict) else None
+                if not isinstance(sec_block, dict) and isinstance(t_obj.get("tauri"), dict):
+                    sec_block = t_obj["tauri"].get("security")
+                if isinstance(sec_block, dict) and "csp" in sec_block and sec_block["csp"] is None:
+                    ln_csp = next((idx_l for idx_l, ltxt in enumerate(lines, 1) if '"csp"' in ltxt), 1)
+                    add(
+                        "HIGH",
+                        "tauri-csp-disabled",
+                        f"{rel_loc}:{ln_csp}",
+                        "Tauri tauri.conf.json sets security.csp to null (disables Content Security Policy completely).",
+                        "Define a strict CSP string (e.g., \"default-src 'self'; script-src 'self'\") in tauri.conf.json.",
+                        lines, ln_csp,
+                    )
+                allow_fs = ((t_obj.get("tauri") or {}).get("allowlist") or {}).get("fs") if isinstance(t_obj.get("tauri"), dict) else None
+                if isinstance(allow_fs, dict) and isinstance(allow_fs.get("scope"), list) and any(str(s).strip() in ("**", "/**") for s in allow_fs["scope"]):
+                    ln_fs = next((idx_l for idx_l, ltxt in enumerate(lines, 1) if '"scope"' in ltxt), 1)
+                    add(
+                        "HIGH",
+                        "tauri-fs-scope-wildcard",
+                        f"{rel_loc}:{ln_fs}",
+                        "Tauri fs.scope grants unrestricted wildcard filesystem access ('**').",
+                        "Restrict fs.scope strictly to $APPDATA/* or $RESOURCE/*.",
+                        lines, ln_fs,
+                    )
+
+        # Android AndroidManifest.xml (debuggable / cleartextTraffic)
+        if low_name == "androidmanifest.xml":
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith("<!--"):
+                    continue
+                if ANDROID_DEBUGGABLE_RE.search(line):
+                    add(
+                        "HIGH",
+                        "android-insecure-config",
+                        f"{rel_loc}:{i}",
+                        "AndroidManifest.xml hardcodes android:debuggable=\"true\" (allows runtime memory/data extraction on release builds).",
+                        "Remove android:debuggable=\"true\" from AndroidManifest.xml and let Gradle manage debuggable per buildType.",
+                        lines, i,
+                    )
+                if ANDROID_CLEARTEXT_RE.search(line):
+                    add(
+                        "MEDIUM",
+                        "android-insecure-config",
+                        f"{rel_loc}:{i}",
+                        "AndroidManifest.xml sets android:usesCleartextTraffic=\"true\" (allows unencrypted HTTP traffic app-wide).",
+                        "Set android:usesCleartextTraffic=\"false\" and use HTTPS with a strict network_security_config.xml.",
+                        lines, i,
+                    )
+
+        # iOS Info.plist App Transport Security disabled (NSAllowsArbitraryLoads -> <true/>)
+        if low_name == "info.plist":
+            for i, line in enumerate(lines, 1):
+                if "NSAllowsArbitraryLoads" in line:
+                    nxt = "\n".join(lines[i : min(len(lines), i + 3)])
+                    if "<true" in nxt.lower():
+                        add(
+                            "HIGH",
+                            "ios-ats-disabled",
+                            f"{rel_loc}:{i}",
+                            "iOS Info.plist disables App Transport Security globally (NSAllowsArbitraryLoads = true).",
+                            "Remove NSAllowsArbitraryLoads=true and enforce HTTPS (or use scoped NSExceptionDomains only if strictly required).",
+                            lines, i,
+                        )
+
+        # Cloudflare wrangler.toml plaintext secrets in [vars]
+        if low_name == "wrangler.toml":
+            in_vars = False
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                st_l = line.strip()
+                if not st_l or st_l.startswith("#"):
+                    continue
+                if st_l.startswith("["):
+                    in_vars = bool(re.match(r"^\[(?:env\.[^.\]]+\.)?vars\]", st_l))
+                    continue
+                if in_vars:
+                    m_wr = WRANGLER_SECRET_KEY_RE.match(line)
+                    if m_wr:
+                        w_key, w_val = m_wr.group(1), m_wr.group(2)
+                        if not _PLACEHOLDER_RE.search(w_val.lower()) and not GENERIC_REFERENCE_VALUE_RE.match(w_val):
+                            add(
+                                "HIGH",
+                                "wrangler-plaintext-secret",
+                                f"{rel_loc}:{i}",
+                                f"Cloudflare wrangler.toml stores secret '{w_key}' in plaintext under [vars] (committed to Git).",
+                                f"Remove '{w_key}' from [vars] and store it via 'wrangler secret put {w_key}'.",
+                                lines, i,
+                            )
+
+        # Next.js next.config.* dangerouslyAllowSVG without contentSecurityPolicy
+        if low_name.startswith("next.config.") and "dangerouslyAllowSVG" in text and "contentSecurityPolicy" not in text:
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                    continue
+                if re.search(r"\bdangerouslyAllowSVG\s*:\s*true\b", line):
+                    add(
+                        "HIGH",
+                        "nextjs-unsafe-svg-config",
+                        f"{rel_loc}:{i}",
+                        "Next.js next.config enables images.dangerouslyAllowSVG: true without a strict contentSecurityPolicy (Stored XSS risk).",
+                        "Disable dangerouslyAllowSVG or add contentDispositionType: 'attachment' and a strict contentSecurityPolicy.",
+                        lines, i,
+                    )
+
+        # Trojan Source (CVE-2021-42574): BiDi override / Unicode TAG characters in source code (skips AI instr & locale dirs)
+        rel_parts_low = {pt.lower() for pt in Path(rel_norm).parts[:-1]}
+        if ext in CODE_EXTS and not is_ai_instr and not (rel_parts_low & LOCALE_PATH_PARTS):
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                if TROJAN_SOURCE_BIDI_RE.search(_strip_emoji_tag_sequences(line)):
+                    add(
+                        "CRITICAL",
+                        "trojan-source-bidi-unicode",
+                        f"{rel_loc}:{i}",
+                        "Invisible Unicode BiDi override or TAG control character detected in source code (Trojan Source CVE-2021-42574).",
+                        "Inspect and strip hidden Unicode directional/TAG characters from this file immediately.",
+                        lines, i,
+                    )
 
         # 2b. PDPA PII Check (Thai National ID Checksum + Credit Card Luhn) & Custom Organization Rules
         is_test_fixture = _is_test_fixture_file(rel_loc)
@@ -2135,6 +3775,8 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
             if ext == ".py":
                 for rule, pat, sev, desc, advice in PYTHON_CODE_PATTERNS:
                     if re.search(pat, line):
+                        if rule == "sql-injection-risk" and _sql_fstring_only_constants(line):
+                            continue
                         eff_sev = _downgrade_for_dev(sev) if is_dev else sev
                         eff_desc = f"[Dev Script] {desc}" if is_dev else desc
                         add(eff_sev, rule, f"{rel_loc}:{i}", eff_desc, advice, lines, i)
@@ -2174,6 +3816,266 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
 
         if ext == ".py":
             scan_python_ast(text, rel_loc, lines)
+            # Django insecure production settings (skipping test files)
+            if not is_test_fixture:
+                for i, line in enumerate(lines, 1):
+                    if len(line) > 5000 or line.strip().startswith("#"):
+                        continue
+                    if DJANGO_INSECURE_SECRET_RE.match(line):
+                        add(
+                            _downgrade_for_dev("HIGH") if is_dev else "HIGH",
+                            "django-insecure-prod-config",
+                            f"{rel_loc}:{i}",
+                            "Django default 'django-insecure-...' SECRET_KEY hardcoded (session/CSRF forgery risk).",
+                            "Load SECRET_KEY from os.environ['DJANGO_SECRET_KEY'] and rotate the exposed key.",
+                            lines, i,
+                        )
+                    elif DJANGO_ALLOWED_HOSTS_WILDCARD_RE.match(line):
+                        add(
+                            _downgrade_for_dev("HIGH") if is_dev else "HIGH",
+                            "django-insecure-prod-config",
+                            f"{rel_loc}:{i}",
+                            "Django ALLOWED_HOSTS = ['*'] accepts any Host header (Host Header Injection / cache poisoning risk).",
+                            "Set ALLOWED_HOSTS to an explicit list of trusted production domains.",
+                            lines, i,
+                        )
+
+        # Android WebView SSL error bypass (handler.proceed() inside onReceivedSslError)
+        if ext in (".java", ".kt") and "onReceivedSslError" in text and "proceed(" in text:
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                    continue
+                if re.search(r"\bhandler\s*\??\.\s*proceed\s*\(\s*\)", line):
+                    add(
+                        "CRITICAL",
+                        "android-insecure-config",
+                        f"{rel_loc}:{i}",
+                        "Android WebView onReceivedSslError() calls handler.proceed() (bypasses HTTPS certificate validation, MITM risk).",
+                        "Call handler.cancel() on SSL errors instead of handler.proceed().",
+                        lines, i,
+                    )
+
+        # ---- v1.2.0 JS/TS & Cross-Language Tier 1/2/3 Sniper Checks ----
+        if ext in JS_TS_EXTS and not is_test_fixture:
+            # Tier 1: Express static root exposure (express.static('.') / express.static(__dirname))
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                st_l = line.strip()
+                if st_l.startswith(("//", "*")):
+                    continue
+                if EXPRESS_STATIC_ROOT_RE.search(line):
+                    add(
+                        "CRITICAL",
+                        "express-static-root-exposure",
+                        f"{rel_loc}:{i}",
+                        "express.static() serves the project root or __dirname directly (exposes .env, .git, and backend source code).",
+                        "Serve only a dedicated public/ directory: express.static(path.join(__dirname, 'public')).",
+                        lines, i,
+                    )
+
+            # Tier 1: Electron BrowserWindow insecure webPreferences
+            if "webPreferences" in text or "BrowserWindow" in text:
+                has_ni = bool(ELECTRON_NODE_INTEGRATION_RE.search(text))
+                has_ci_false = bool(ELECTRON_CONTEXT_ISOLATION_FALSE_RE.search(text))
+                for i, line in enumerate(lines, 1):
+                    if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                        continue
+                    if (
+                        ELECTRON_NODE_INTEGRATION_RE.search(line)
+                        or ELECTRON_CONTEXT_ISOLATION_FALSE_RE.search(line)
+                        or ELECTRON_WEB_SECURITY_FALSE_RE.search(line)
+                        or ELECTRON_INSECURE_CONTENT_RE.search(line)
+                    ):
+                        sev_el = "CRITICAL" if (has_ni and has_ci_false) else "HIGH"
+                        add(
+                            sev_el,
+                            "electron-insecure-webpreferences",
+                            f"{rel_loc}:{i}",
+                            "Electron BrowserWindow sets insecure webPreferences (nodeIntegration/contextIsolation/webSecurity — XSS to OS RCE risk).",
+                            "Enforce nodeIntegration: false, contextIsolation: true, sandbox: true, and webSecurity: true.",
+                            lines, i,
+                        )
+
+            # Tier 2: NoSQL Injection & Mass Assignment (Model.findOne(req.body) / update(req.body))
+            if "req.body" in text or "req.query" in text:
+                if not NOSQL_VALIDATED_RE.search(text):
+                    for i, line in enumerate(lines, 1):
+                        if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                            continue
+                        if NOSQL_FIND_REQ_BODY_RE.search(line):
+                            add(
+                                "HIGH",
+                                "nosql-mass-assignment-req-body",
+                                f"{rel_loc}:{i}",
+                                "Raw req.body/req.query passed directly to DB find/findOne() (NoSQL operator injection / auth bypass risk, CWE-943).",
+                                "Validate fields with Zod/Joi and explicitly extract primitive string fields before querying.",
+                                lines, i,
+                            )
+                        elif NOSQL_WRITE_REQ_BODY_RE.search(line):
+                            add(
+                                "MEDIUM",
+                                "nosql-mass-assignment-req-body",
+                                f"{rel_loc}:{i}",
+                                "Raw req.body passed directly to DB create/update() (Mass Assignment privilege escalation risk, CWE-915).",
+                                "Pick only allowlisted fields via destructuring or a Zod/Joi schema before persisting.",
+                                lines, i,
+                            )
+
+            # Tier 2: Hardcoded JS JWT secret & env fallback
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                    continue
+                if JS_JWT_HARDCODED_RE.search(line) or JWT_ENV_FALLBACK_RE.search(line):
+                    add(
+                        "HIGH",
+                        "auth-jwt-hardcoded-secret",
+                        f"{rel_loc}:{i}",
+                        "JWT signing/verification uses a hardcoded literal secret or unsafe default fallback (token forgery risk, CWE-798).",
+                        "Require process.env.JWT_SECRET with no hardcoded fallback and fail fast if unset.",
+                        lines, i,
+                    )
+
+            # Tier 2: JS ReDoS evil regex literals
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                    continue
+                for m_rx in JS_REGEX_LITERAL_RE.finditer(line):
+                    rx_pat = m_rx.group(1) or m_rx.group(2) or ""
+                    if rx_pat and _has_catastrophic_backtracking(rx_pat):
+                        add(
+                            "MEDIUM",
+                            "code-redos-evil-regex",
+                            f"{rel_loc}:{i}",
+                            "JavaScript regular expression contains nested unbounded quantifiers or overlapping alternation (ReDoS event-loop freeze risk, CWE-1333).",
+                            "Refactor the regex to remove nested quantifiers or use disjoint delimiters.",
+                            lines, i,
+                        )
+                        break
+
+            # Tier 3 Kill-Chain: JS/TS Prototype Pollution (requires >=2-level write AND missing __proto__ guard)
+            for pp_line, pp_detail in _check_js_prototype_pollution(text):
+                add(
+                    "HIGH",
+                    "js-prototype-pollution-unsafe-merge",
+                    f"{rel_loc}:{pp_line}",
+                    pp_detail,
+                    "Explicitly skip '__proto__', 'constructor', and 'prototype' keys (or use Object.create(null) / Map).",
+                    lines, pp_line,
+                )
+
+            # Tier 3 Kill-Chain: JS/TS LLM Output -> Unsafe Execution / Unsanitized HTML Sink (OWASP LLM05)
+            llm_js_vars = set(m.group(1) for m in JS_LLM_OUTPUT_VAR_RE.finditer(text))
+            has_js_sanitizer = bool(JS_SANITIZER_RE.search(text))
+            if llm_js_vars or JS_LLM_DIRECT_CHAIN_RE.search(text):
+                var_alt = "|".join(re.escape(v) for v in sorted(llm_js_vars, key=len, reverse=True)) if llm_js_vars else ""
+                for i, line in enumerate(lines, 1):
+                    if len(line) > 5000 or line.strip().startswith(("//", "*")):
+                        continue
+                    has_direct = bool(JS_LLM_DIRECT_CHAIN_RE.search(line))
+                    has_var = bool(var_alt and re.search(rf"\b(?:{var_alt})\b", line))
+                    if not (has_direct or has_var):
+                        continue
+                    if re.search(r"(?:(?<!\.)\beval|\bnew\s+Function|\bexec(?:Sync)?)\s*\(", line):
+                        add(
+                            "CRITICAL",
+                            "ai-llm-output-unsafe-sink",
+                            f"{rel_loc}:{i}",
+                            "LLM SDK output passed directly into eval()/Function()/exec() (OWASP LLM05 Indirect RCE risk).",
+                            "Never execute raw LLM output directly; validate strictly or run in an isolated sandbox.",
+                            lines, i,
+                        )
+                    elif (not has_js_sanitizer) and re.search(r"\b(?:dangerouslySetInnerHTML|innerHTML\s*=|v-html)\b", line):
+                        add(
+                            "HIGH",
+                            "ai-llm-output-unsafe-sink",
+                            f"{rel_loc}:{i}",
+                            "LLM SDK output rendered into raw HTML (dangerouslySetInnerHTML/innerHTML) without DOMPurify sanitization (OWASP LLM05 XSS risk).",
+                            "Sanitize LLM HTML/Markdown output with DOMPurify.sanitize() before rendering.",
+                            lines, i,
+                        )
+
+        # Tier 2: Payment Webhook missing signature verification (JS/TS/Py, non-test)
+        if ext in (JS_TS_EXTS | {".py"}) and not is_test_fixture:
+            if PAYMENT_WEBHOOK_EVENT_RE.search(text) and PAYMENT_WEBHOOK_RAW_PARSE_RE.search(text) and not PAYMENT_WEBHOOK_VERIFY_RE.search(text):
+                ln_wh = next((idx_l for idx_l, ltxt in enumerate(lines, 1) if PAYMENT_WEBHOOK_EVENT_RE.search(ltxt)), 1)
+                add(
+                    "MEDIUM",
+                    "webhook-unverified-payment",
+                    f"{rel_loc}:{ln_wh}",
+                    "Payment webhook handler parses raw request body without visible cryptographic signature verification (forged payment event risk).",
+                    "Verify the webhook signature (e.g., stripe.webhooks.constructEvent() or HMAC-SHA256) against the raw body before trusting events.",
+                    lines, ln_wh,
+                )
+
+        # Tier 2: Insecure Auth/Session Cookie flags (JS/TS/Py, non-test, non-dev)
+        if ext in (JS_TS_EXTS | {".py"}) and not is_test_fixture and not is_dev:
+            for i, line in enumerate(lines, 1):
+                if len(line) > 5000:
+                    continue
+                st_l = line.strip()
+                if st_l.startswith(("#", "//", "*")):
+                    continue
+                is_ho_false = bool(COOKIE_HTTPONLY_FALSE_RE.search(line))
+                is_sec_false = bool(COOKIE_SECURE_FALSE_RE.search(line))
+                if not (is_ho_false or is_sec_false):
+                    continue
+                # Scope strictly to the current cookie statement (never bleed forward/backward across sibling statements)
+                if re.search(r"\b(?:set_?cookie|cookie)\s*\(", line, re.I):
+                    stmt_ctx = line
+                else:
+                    stmt_lines = [line]
+                    for prev_idx in range(i - 2, max(-1, i - 7), -1):
+                        pl = lines[prev_idx]
+                        if pl.strip().endswith(";"):
+                            break
+                        stmt_lines.append(pl)
+                        if re.search(r"\b(?:set_?cookie|cookie|session)\s*\(", pl, re.I):
+                            break
+                    stmt_ctx = "\n".join(reversed(stmt_lines))
+                # Needs BOTH cookie/session context and an auth-related name: SMTP/Redis/DB clients also
+                # use "secure: false" next to "auth: {...}", but they are not cookies.
+                if not (COOKIE_CTX_RE.search(stmt_ctx) and AUTH_COOKIE_CTX_RE.search(stmt_ctx)):
+                    continue
+                has_ss_none = bool(COOKIE_SAMESITE_NONE_RE.search(stmt_ctx))
+                if is_ho_false:
+                    add(
+                        "HIGH",
+                        "auth-cookie-insecure-flags",
+                        f"{rel_loc}:{i}",
+                        "Auth/session cookie explicitly disables HttpOnly (httpOnly: false — enables session theft via XSS, CWE-1004).",
+                        "Set httpOnly: true (and secure: true in production) on all authentication and session cookies.",
+                        lines, i,
+                    )
+                elif is_sec_false:
+                    add(
+                        "HIGH" if has_ss_none else "MEDIUM",
+                        "auth-cookie-insecure-flags",
+                        f"{rel_loc}:{i}",
+                        "Auth/session cookie hardcodes secure: false"
+                        + (" alongside sameSite: 'none'" if has_ss_none else " (transmittable over plaintext HTTP, CWE-614)."),
+                        "Set secure: true (or secure: process.env.NODE_ENV === 'production') on auth/session cookies.",
+                        lines, i,
+                    )
+
+        # Tier 3 Kill-Chain: Non-constant-time HMAC/Webhook signature comparison (JS/TS/Go/PHP; Python handled via AST above)
+        if ext in (JS_TS_EXTS | {".go", ".php"}) and not is_test_fixture:
+            if TIMING_HMAC_CTX_RE.search(text) and not TIMING_SAFE_CMP_RE.search(text):
+                for i, line in enumerate(lines, 1):
+                    if len(line) > 5000:
+                        continue
+                    st_l = line.strip()
+                    if st_l.startswith(("//", "#", "*")):
+                        continue
+                    if TIMING_UNSAFE_CMP_RE.search(line):
+                        add(
+                            "MEDIUM",
+                            "crypto-timing-attack-signature",
+                            f"{rel_loc}:{i}",
+                            "HMAC/webhook signature compared using non-constant-time equality operator (Timing Attack risk, CWE-208).",
+                            "Use crypto.timingSafeEqual() (Node.js), subtle.ConstantTimeCompare() (Go), or hash_equals() (PHP).",
+                            lines, i,
+                        )
 
     def scan_tree():
         for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
@@ -2197,6 +4099,39 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                             rl,
                             f"Sensitive customer/PII data file ({fn}) present in project without .gitignore protection",
                             "Move real data files outside the repository and add *.csv / *.xlsx to .gitignore.",
+                        )
+                    continue
+                if low in SENSITIVE_STATE_FILENAMES or FIREBASE_ADMINSDK_FILE_RE.search(fn):
+                    fp = Path(dirpath) / fn
+                    try:
+                        rl = str(fp.relative_to(root_path))
+                    except ValueError:
+                        rl = str(fp)
+                    if not is_local_gitignored_only(rl):
+                        add(
+                            "CRITICAL",
+                            "sensitive-infra-state-file",
+                            rl,
+                            f"Sensitive infrastructure state / credential file ({fn}) present without .gitignore protection (contains plaintext secrets).",
+                            f"Remove {fn} from Git, add it to .gitignore, use remote encrypted state/Secret Manager, and rotate exposed credentials.",
+                        )
+                    continue
+                if low.endswith(SENSITIVE_SIGNING_KEY_EXTS) or APPLE_AUTHKEY_P8_RE.match(fn):
+                    fp = Path(dirpath) / fn
+                    try:
+                        rl = str(fp.relative_to(root_path))
+                    except ValueError:
+                        rl = str(fp)
+                    if not is_local_gitignored_only(rl):
+                        is_fixture_key = _is_test_fixture_file(rl)
+                        add(
+                            "INFO" if is_fixture_key else "CRITICAL",
+                            "sensitive-signing-key-file",
+                            rl,
+                            (f"[Test Fixture] Certificate/keystore ({fn}) inside a test fixture folder - confirm it is a throwaway test key."
+                             if is_fixture_key else
+                             f"Mobile/TLS signing key or certificate bundle ({fn}) present in repository without .gitignore protection."),
+                            f"Remove {fn} from version control, add *.keystore / *.jks / *.p12 / *.pfx / AuthKey_*.p8 to .gitignore, and store in CI secrets.",
                         )
                     continue
                 if low.endswith((".min.js", ".bundle.js", ".chunk.js", ".min.css", ".map")):
@@ -2356,16 +4291,24 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                                 f"Leaked secret ({rule_name}: {mask(m.group(0))}) found in Git history commit {current_commit}",
                                 "Revoke the exposed credential immediately and purge Git history with git filter-repo before pushing.",
                             )
+                    if "eyJ" in content:
+                        for m_hj in JWT_CANDIDATE_RE.finditer(content):
+                            if _is_supabase_service_role_jwt(m_hj.group(0)):
+                                key = (current_commit, "supabase-service-role-jwt", current_file)
+                                if key not in seen_hist:
+                                    seen_hist.add(key)
+                                    add(
+                                        "CRITICAL",
+                                        "git-history-secret",
+                                        f"{current_file} (commit {current_commit})",
+                                        f"Leaked Supabase service_role JWT ({mask(m_hj.group(0))}) found in Git history commit {current_commit}",
+                                        "Rotate the Supabase service_role key immediately and purge Git history with git filter-repo.",
+                                    )
         except Exception:
             pass
 
-    if staged_only and is_git_repo:
-        try:
-            r = _git(["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"], root_path, 8, literal=False)
-            staged_files = [x for x in r.stdout.split("\0") if x] if r.returncode == 0 else []
-        except Exception:
-            staged_files = []
-        for sf in staged_files:
+    def _scan_selected_git_files(rel_paths: list[str], from_index: bool):
+        for sf in rel_paths:
             fp = root_path / sf
             fn = fp.name
             if fn in GENERATED_REPORT_FILES or fp.resolve() in TOOL_OWN_FILES:
@@ -2390,19 +4333,93 @@ def scan_target(target=".", staged_only: bool = False) -> list[dict]:
                 )
                 continue
             low = fn.lower()
+            if low in SENSITIVE_STATE_FILENAMES or FIREBASE_ADMINSDK_FILE_RE.search(fn):
+                add(
+                    "CRITICAL",
+                    "sensitive-infra-state-file",
+                    sf,
+                    f"Sensitive infrastructure state / credential file ({fn}) detected in Git diff/index.",
+                    f'Remove {fn} from Git (git rm --cached "{sf}"), add to .gitignore, and rotate credentials.',
+                )
+                continue
+            if low.endswith(SENSITIVE_SIGNING_KEY_EXTS) or APPLE_AUTHKEY_P8_RE.match(fn):
+                is_fixture_key = _is_test_fixture_file(sf)
+                add(
+                    "INFO" if is_fixture_key else "CRITICAL",
+                    "sensitive-signing-key-file",
+                    sf,
+                    (f"[Test Fixture] Certificate/keystore ({fn}) inside a test fixture folder - confirm it is a throwaway test key."
+                     if is_fixture_key else
+                     f"Mobile/TLS signing key or certificate bundle ({fn}) detected in Git diff/index."),
+                    f'Remove {fn} from Git (git rm --cached "{sf}") and store signing credentials in CI secrets.',
+                )
+                continue
             if low.endswith((".min.js", ".bundle.js", ".chunk.js", ".min.css", ".map")):
                 continue
             if low.endswith(SECRET_EXTS) or low in SENSITIVE_SCAN_FILENAMES or low.startswith("dockerfile."):
-                try:
-                    blob = _git(["show", f":./{sf}"], root_path, 8, literal=False)
-                except Exception:
-                    continue
-                if blob.returncode == 0:
-                    scan_file(fp, text_override=blob.stdout, rel_override=sf)
+                if from_index:
+                    try:
+                        blob = _git(["show", f":./{sf}"], root_path, 8, literal=False)
+                    except Exception:
+                        continue
+                    if blob.returncode == 0:
+                        scan_file(fp, text_override=blob.stdout, rel_override=sf)
+                else:
+                    if _is_safe_regular_file(fp, root_path):
+                        scan_file(fp, rel_override=sf)
+
+    if staged_only and is_git_repo:
+        try:
+            # --relative: paths relative to (and limited to) the scan target, which may be a repo subfolder
+            r = _git(["diff", "--cached", "--relative", "--name-only", "-z", "--diff-filter=ACMR"], root_path, 8, literal=False)
+            staged_files = [x for x in r.stdout.split("\0") if x] if r.returncode == 0 else []
+        except Exception:
+            staged_files = []
+        _scan_selected_git_files(staged_files, from_index=True)
+    elif diff_base is not None:
+        if not is_git_repo:
+            raise ValueError(f"--diff requires a Git repository: {root_path}")
+        if not diff_base or diff_base.startswith("-"):
+            raise ValueError(f"Invalid --diff ref: {diff_base!r}")
+        # "--" forces diff_base to be read as a revision (never as a file path); --relative keeps paths
+        # relative to the scan target when it is a subfolder of the repository.
+        r = _git(["diff", "--relative", "--ignore-cr-at-eol", "--numstat", "-z", "--diff-filter=ACMR", diff_base, "--"],
+                 root_path, 10, literal=False)
+        if r.returncode != 0:
+            raise ValueError(f"Git diff failed for ref '{diff_base}': {(r.stderr or '').strip()[:160]}")
+        diff_files: list[str] = []
+        raw_parts = r.stdout.split("\0")
+        idx_p = 0
+        while idx_p < len(raw_parts):
+            entry = raw_parts[idx_p]
+            idx_p += 1
+            if not entry:
+                continue
+            cols = entry.split("\t", 2)
+            if len(cols) < 3:
+                continue
+            added_s, deleted_s, path_part = cols
+            if path_part == "" and idx_p + 1 < len(raw_parts):
+                # Renamed entry in --numstat -z: <add>\t<del>\t\0<old>\0<new>\0
+                _old_p = raw_parts[idx_p]
+                path_part = raw_parts[idx_p + 1]
+                idx_p += 2
+            if path_part and not (added_s == "0" and deleted_s == "0"):
+                diff_files.append(path_part)
+        # New files that were never "git add"-ed do not appear in git diff; include untracked,
+        # non-ignored files so a brand-new file with a secret is not silently skipped.
+        r_un = _git(["ls-files", "--others", "--exclude-standard", "-z"], root_path, 10, literal=False)
+        if r_un.returncode == 0:
+            for up in r_un.stdout.split("\0"):
+                if up and up not in diff_files:
+                    diff_files.append(up)
+        _scan_selected_git_files(diff_files, from_index=False)
     else:
-        scan_dependencies()
-        scan_npm_dependencies()
-        scan_flutter_dependencies()
+        if not offline:
+            scan_dependencies()
+            scan_npm_dependencies()
+            scan_flutter_dependencies()
+            scan_extra_lockfiles()
         scan_tree()
         check_env_git_safety()
         check_deploy_exposure()
@@ -2762,7 +4779,571 @@ REMEDIATION_PLAYBOOKS = {
         "before": 'cidr_blocks = ["0.0.0.0/0"] # port 5432',
         "after": 'cidr_blocks = ["10.0.0.0/16"] # private VPC only'
     },
+    # ---- v1.2.0 Remediation Playbooks ----
+    "supabase-service-role-jwt": {
+        "title": "Rotate & Move Supabase service_role JWT Strictly Server-Side",
+        "why": "The Supabase service_role JWT bypasses all Row Level Security (RLS) policies, granting full administrative read/write access to every table.",
+        "steps": [
+            "Rotate the service_role key immediately in Supabase Dashboard -> Project Settings -> API.",
+            "Keep service_role strictly inside server-side environment variables and use the public anon key on the client."
+        ],
+        "before": 'const supabase = createClient(url, "eyJ...service_role...")',
+        "after": 'const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)'
+    },
+    "config-supabase-rls-permissive-write": {
+        "title": "Tighten Permissive Write Row Level Security (RLS) Policy",
+        "why": "A mutating RLS policy (FOR ALL / INSERT / UPDATE / DELETE) with USING (true) or WITH CHECK (true) lets any user overwrite or delete rows across the table.",
+        "steps": [
+            "Restrict write policies to authenticated owners using auth.uid() = user_id.",
+            "Keep public USING (true) strictly for read-only FOR SELECT catalog tables if needed."
+        ],
+        "before": "CREATE POLICY open_write ON posts FOR ALL USING (true) WITH CHECK (true);",
+        "after": "CREATE POLICY owner_write ON posts FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);"
+    },
+    "gcp-service-account-json": {
+        "title": "Revoke Exposed GCP Service Account JSON Key",
+        "why": "A committed GCP Service Account JSON key grants direct IAM authentication to Google Cloud APIs, storage buckets, and databases.",
+        "steps": [
+            "Delete the leaked key immediately in Google Cloud Console -> IAM & Admin -> Service Accounts -> Keys.",
+            "Migrate to Workload Identity Federation or attached compute service accounts instead of static JSON keys."
+        ],
+        "before": 'cred = service_account.Credentials.from_service_account_file("sa-key.json")',
+        "after": 'import google.auth\ncreds, project = google.auth.default()'
+    },
+    "sensitive-infra-state-file": {
+        "title": "Remove Infrastructure State / Credential File from Repository",
+        "why": "Files such as terraform.tfstate, kubeconfig, .pgpass, and firebase-adminsdk JSON store cloud credentials and database passwords in plaintext.",
+        "steps": [
+            "Remove the file from Git tracking with git rm --cached and add it to .gitignore.",
+            "Move Terraform state to an encrypted remote backend (S3 + KMS / GCS) and rotate exposed credentials."
+        ],
+        "before": "# Committed terraform.tfstate in repo root",
+        "after": "# Ignore state files in .gitignore and store state in an encrypted remote backend"
+    },
+    "sensitive-signing-key-file": {
+        "title": "Remove Signing Keystore / Certificate Bundle from Repository",
+        "why": "Committed Android keystores, Apple AuthKey .p8 files, and .p12/.pfx certificates allow attackers to sign malicious app updates or impersonate your service.",
+        "steps": [
+            "Remove the keystore/certificate from Git tracking and add *.keystore, *.jks, *.p12, *.pfx, AuthKey_*.p8 to .gitignore.",
+            "Store signing credentials in encrypted CI/CD secret vaults and rotate compromised certificates."
+        ],
+        "before": "# Committed release.keystore or AuthKey_XXXX.p8 in repo",
+        "after": "# Inject signing keystore at build time from encrypted CI secrets"
+    },
+    "tls-env-verify-disabled": {
+        "title": "Re-enable Global TLS Certificate Verification",
+        "why": "Setting NODE_TLS_REJECT_UNAUTHORIZED=0 or PYTHONHTTPSVERIFY=0 disables HTTPS certificate verification across the entire runtime, enabling trivial MITM attacks.",
+        "steps": [
+            "Remove NODE_TLS_REJECT_UNAUTHORIZED=0 / PYTHONHTTPSVERIFY=0 from code, scripts, and CI configs.",
+            "If using internal CAs, configure NODE_EXTRA_CA_CERTS or REQUESTS_CA_BUNDLE instead."
+        ],
+        "before": 'process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"',
+        "after": '// Configure NODE_EXTRA_CA_CERTS for private CAs instead of disabling TLS validation'
+    },
+    "electron-insecure-webpreferences": {
+        "title": "Harden Electron BrowserWindow webPreferences",
+        "why": "Setting nodeIntegration: true, contextIsolation: false, or webSecurity: false turns any renderer XSS bug into full OS Remote Code Execution.",
+        "steps": [
+            "Enable contextIsolation: true, sandbox: true, webSecurity: true, and nodeIntegration: false.",
+            "Expose only minimal, validated IPC methods via contextBridge in preload.js."
+        ],
+        "before": "webPreferences: { nodeIntegration: true, contextIsolation: false }",
+        "after": "const prefs = { nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true }"
+    },
+    "tauri-csp-disabled": {
+        "title": "Enforce Strict CSP & Scoped Filesystem in Tauri",
+        "why": "Setting security.csp to null or fs.scope to ['**'] disables WebView XSS defenses and exposes the entire local filesystem.",
+        "steps": [
+            "Define a strict Content Security Policy string in tauri.conf.json.",
+            "Restrict fs.scope to dedicated app directories such as $APPDATA/*."
+        ],
+        "before": '{"app": {"security": {"csp": null}}}',
+        "after": '{"app": {"security": {"csp": "default-src \'self\'; script-src \'self\'"}}}'
+    },
+    "tauri-fs-scope-wildcard": {
+        "title": "Restrict Tauri Filesystem Scope",
+        "why": "fs.scope ['**'] lets any script running in the WebView read and write the entire local filesystem, turning an XSS bug into full data theft.",
+        "steps": [
+            "Limit fs.scope to dedicated app directories such as $APPDATA/* or $RESOURCE/*."
+        ],
+        "before": '{"tauri": {"allowlist": {"fs": {"scope": ["**"]}}}}',
+        "after": '{"tauri": {"allowlist": {"fs": {"scope": ["$APPDATA/*"]}}}}'
+    },
+    "android-insecure-config": {
+        "title": "Harden Android Release Manifest & WebView SSL Handling",
+        "why": "Hardcoding android:debuggable='true', usesCleartextTraffic='true', or calling handler.proceed() on SSL errors exposes app data to extraction and MITM attacks.",
+        "steps": [
+            "Remove android:debuggable='true' and set android:usesCleartextTraffic='false' in AndroidManifest.xml.",
+            "Always call handler.cancel() inside WebViewClient.onReceivedSslError()."
+        ],
+        "before": "override fun onReceivedSslError(v: WebView, handler: SslErrorHandler, e: SslError) { handler.proceed() }",
+        "after": "// Reject invalid certificates: call handler.cancel() in onReceivedSslError()"
+    },
+    "ios-ats-disabled": {
+        "title": "Enforce iOS App Transport Security (ATS)",
+        "why": "Setting NSAllowsArbitraryLoads to true disables HTTPS enforcement app-wide, exposing API traffic to interception.",
+        "steps": [
+            "Remove NSAllowsArbitraryLoads=true from Info.plist and serve all endpoints over TLS 1.2+."
+        ],
+        "before": "<key>NSAllowsArbitraryLoads</key><true/>",
+        "after": "<!-- Enforce default ATS HTTPS transport in Info.plist -->"
+    },
+    "express-static-root-exposure": {
+        "title": "Serve Only a Dedicated public/ Directory with express.static()",
+        "why": "Calling express.static('.') or express.static(__dirname) exposes .env, .git, and backend source code directly over HTTP.",
+        "steps": [
+            "Pass a dedicated static subfolder such as path.join(__dirname, 'public') to express.static()."
+        ],
+        "before": "app.use(express.static(__dirname))",
+        "after": "app.use(express.static(path.join(__dirname, 'public')))"
+    },
+    "django-insecure-prod-config": {
+        "title": "Harden Django SECRET_KEY and ALLOWED_HOSTS",
+        "why": "A hardcoded django-insecure SECRET_KEY allows session/CSRF forgery, while ALLOWED_HOSTS = ['*'] enables Host Header Injection.",
+        "steps": [
+            "Load SECRET_KEY from os.environ['DJANGO_SECRET_KEY'] and list explicit hostnames in ALLOWED_HOSTS."
+        ],
+        "before": "SECRET_KEY = 'django-insecure-demo'\nALLOWED_HOSTS = ['*']",
+        "after": "import os\nSECRET_KEY = os.environ['DJANGO_SECRET_KEY']\nALLOWED_HOSTS = ['app.example.com']"
+    },
+    "flask-debug-exposed": {
+        "title": "Disable Flask Debug Mode on Public Network Interfaces",
+        "why": "Running app.run(host='0.0.0.0', debug=True) exposes the interactive Werkzeug debugger over the network, allowing Remote Code Execution.",
+        "steps": [
+            "Set debug=False in production and run behind a production WSGI/ASGI server (gunicorn/uvicorn)."
+        ],
+        "before": "app.run(host='0.0.0.0', debug=True)",
+        "after": "app.run(host='127.0.0.1', debug=False)"
+    },
+    "nextjs-unsafe-svg-config": {
+        "title": "Add Strict CSP When Enabling dangerouslyAllowSVG in Next.js",
+        "why": "Enabling images.dangerouslyAllowSVG: true without a strict contentSecurityPolicy allows uploaded SVGs to execute scripts on your origin (Stored XSS).",
+        "steps": [
+            "Disable dangerouslyAllowSVG or configure contentDispositionType: 'attachment' and contentSecurityPolicy."
+        ],
+        "before": "images: { dangerouslyAllowSVG: true }",
+        "after": "images: { dangerouslyAllowSVG: false }"
+    },
+    "ml-unsafe-torch-load": {
+        "title": "Pass weights_only=True to torch.load() or Use safetensors",
+        "why": "PyTorch torch.load() uses Python pickle by default; loading an untrusted .pt/.pth checkpoint executes arbitrary code.",
+        "steps": [
+            "Always pass weights_only=True to torch.load().",
+            "Prefer safetensors format for distributing and loading model weights."
+        ],
+        "before": "model = torch.load('checkpoint.pt')",
+        "after": "model = torch.load('checkpoint.pt', weights_only=True)"
+    },
+    "terraform-iam-wildcard-admin": {
+        "title": "Apply Least Privilege to Terraform IAM Policies",
+        "why": "A single IAM statement granting Action: '*' on Resource: '*' is full administrator access and maximizes blast radius during a breach.",
+        "steps": [
+            "Scope IAM actions and resource ARNs to the exact operations each role needs.",
+            "Use AWS IAM Access Analyzer to generate a least-privilege policy from real usage."
+        ],
+        "before": 'statement {\n  actions   = ["*"]\n  resources = ["*"]\n}',
+        "after": 'statement {\n  actions   = ["s3:GetObject"]\n  resources = ["arn:aws:s3:::app-assets/*"]\n}'
+    },
+    "terraform-rds-publicly-accessible": {
+        "title": "Keep RDS Databases Off the Public Internet",
+        "why": "publicly_accessible = true gives the database a public endpoint, exposing it to internet-wide credential stuffing and exploit scanning.",
+        "steps": [
+            "Set publicly_accessible = false and place RDS instances in private subnets.",
+            "Reach the database through a bastion, VPN, or AWS SSM Session Manager port forwarding."
+        ],
+        "before": 'publicly_accessible = true',
+        "after": 'publicly_accessible = false'
+    },
+    "k8s-insecure-container-security": {
+        "title": "Harden Kubernetes Container securityContext",
+        "why": "Running as root (runAsUser: 0), allowing privilege escalation, using hostNetwork: true, or adding SYS_ADMIN/ALL enables container escape.",
+        "steps": [
+            "Set runAsNonRoot: true, allowPrivilegeEscalation: false, hostNetwork: false, and drop ALL capabilities."
+        ],
+        "before": "securityContext:\n  allowPrivilegeEscalation: true\n  runAsUser: 0",
+        "after": "securityContext:\n  runAsNonRoot: true\n  allowPrivilegeEscalation: false\n  capabilities:\n    drop: ['ALL']"
+    },
+    "wrangler-plaintext-secret": {
+        "title": "Move Secrets Out of wrangler.toml [vars]",
+        "why": "Variables in wrangler.toml [vars] are committed in plaintext to Git; use Wrangler encrypted secrets instead.",
+        "steps": [
+            "Delete the secret entry from [vars] in wrangler.toml.",
+            "Set it securely using: wrangler secret put <SECRET_NAME>."
+        ],
+        "before": '[vars]\nSTRIPE_SECRET = "live_value_here"',
+        "after": '# Store secrets via: wrangler secret put STRIPE_SECRET'
+    },
+    "trojan-source-bidi-unicode": {
+        "title": "Remove Hidden BiDi / Unicode TAG Control Characters (Trojan Source)",
+        "why": "Bidirectional override and Unicode TAG characters render code differently to human reviewers than to compilers/interpreters, hiding backdoors.",
+        "steps": [
+            "Inspect the flagged line in a hex/escape viewer and remove all hidden Unicode directional or TAG characters."
+        ],
+        "before": "# Line containing hidden U+202E BiDi override character",
+        "after": "# Plain ASCII/UTF-8 source code without BiDi override controls"
+    },
+    "webhook-unverified-payment": {
+        "title": "Verify Cryptographic Signature on Payment Webhooks",
+        "why": "Parsing payment webhook JSON without verifying the provider's cryptographic signature allows attackers to forge paid subscription events for free.",
+        "steps": [
+            "Read the raw request body bytes and verify the signature header using the provider SDK (e.g., stripe.webhooks.constructEvent()).",
+            "Reject any request whose signature verification fails with HTTP 400."
+        ],
+        "before": "const event = await req.json(); // checkout.session.completed",
+        "after": "const event = stripe.webhooks.constructEvent(rawBody, sig, process.env.STRIPE_WEBHOOK_SECRET);"
+    },
+    "nosql-mass-assignment-req-body": {
+        "title": "Validate & Allowlist Fields Before Passing req.body to Database Queries",
+        "why": "Passing raw req.body into findOne() allows NoSQL operator injection ({ $ne: '' }), and passing it into create/update() enables Mass Assignment (e.g., setting role='admin').",
+        "steps": [
+            "Validate req.body with Zod/Joi and explicitly extract only allowlisted fields."
+        ],
+        "before": "const user = await User.findOne(req.body);",
+        "after": "const { email } = schema.parse(req.body);\nconst user = await User.findOne({ email: String(email) });"
+    },
+    "auth-jwt-hardcoded-secret": {
+        "title": "Load JWT Signing Key Exclusively from Environment Secrets",
+        "why": "Hardcoding a JWT secret literal or using a default fallback (|| 'dev-secret') lets anyone forge valid administrator tokens.",
+        "steps": [
+            "Read the signing key from os.environ['JWT_SECRET'] / process.env.JWT_SECRET and fail startup if missing."
+        ],
+        "before": "token = jwt.encode(payload, 'my-hardcoded-secret', algorithm='HS256')",
+        "after": "import os\njwt_key = os.environ['JWT_SECRET']\ntoken = jwt.encode(payload, jwt_key, algorithm='HS256')"
+    },
+    "auth-cookie-insecure-flags": {
+        "title": "Enforce HttpOnly and Secure Flags on Auth/Session Cookies",
+        "why": "Disabling httpOnly allows XSS scripts to steal session cookies via document.cookie; hardcoding secure: false allows interception over HTTP.",
+        "steps": [
+            "Set httpOnly: true, sameSite: 'lax' (or 'strict'), and secure: true in production."
+        ],
+        "before": "res.cookie('session_id', val, { httpOnly: false, secure: false })",
+        "after": "res.cookie('session_id', val, { httpOnly: true, secure: true, sameSite: 'lax' })"
+    },
+    "docker-copy-missing-dockerignore": {
+        "title": "Add .dockerignore Excluding .env and .git Before COPY . .",
+        "why": "Running COPY . . without a .dockerignore silently bakes local .env secrets and .git history directly into the built container image.",
+        "steps": [
+            "Create a .dockerignore file in the build context excluding .env, .env.*, .git, and local secret files."
+        ],
+        "before": "COPY . /app  # with no .dockerignore",
+        "after": "# Add .dockerignore containing .env, .env.*, .git\nCOPY src/ /app/src/"
+    },
+    "cicd-gha-unpinned-third-party-action": {
+        "title": "Pin Third-Party GitHub Actions to Immutable Commit SHAs",
+        "why": "Mutable version tags (@v1) or branch refs (@main) on third-party actions can be silently moved by an attacker to steal CI/CD secrets.",
+        "steps": [
+            "Replace @v1 / @main with the full 40-character commit SHA and keep the version as a comment."
+        ],
+        "before": "- uses: third-party/setup-tool@main",
+        "after": "- uses: third-party/setup-tool@0123456789abcdef0123456789abcdef01234567 # v1.0.0"
+    },
+    "code-redos-evil-regex": {
+        "title": "Eliminate Catastrophic Backtracking (ReDoS) in Regular Expression",
+        "why": "Nested unbounded quantifiers like (a+)+ or ([a-z]+)* exhibit exponential runtime on crafted input, freezing CPU/event loops from a single HTTP request.",
+        "steps": [
+            "Flatten nested quantifiers or use disjoint character classes and explicit delimiters."
+        ],
+        "before": "pattern = re.compile(r'^([a-zA-Z0-9]+)+$')",
+        "after": "pattern = re.compile(r'^[a-zA-Z0-9]+$')"
+    },
+    "js-prototype-pollution-unsafe-merge": {
+        "title": "Block __proto__, constructor, and prototype Keys in Deep Merge / Path Setters",
+        "why": "Recursive object merges and dotted-path setters that write nested dynamic keys without filtering '__proto__' allow attackers to pollute Object.prototype across the Node.js runtime.",
+        "steps": [
+            "Explicitly reject '__proto__', 'constructor', and 'prototype' keys before assigning, or use Map / Object.create(null)."
+        ],
+        "before": "function merge(t, s) { for (const k in s) { if (typeof s[k]==='object') merge(t[k], s[k]); else t[k]=s[k]; } }",
+        "after": "const BLOCKED = new Set(['__proto__', 'constructor', 'prototype']);\n// Skip blocked keys before merging"
+    },
+    "crypto-timing-attack-signature": {
+        "title": "Use Constant-Time Comparison for HMAC & Webhook Signatures",
+        "why": "Standard equality (== / ===) short-circuits on the first mismatched byte, letting attackers leak valid HMAC signatures byte-by-byte via response timing.",
+        "steps": [
+            "Use hmac.compare_digest() in Python, crypto.timingSafeEqual() in Node.js, subtle.ConstantTimeCompare() in Go, or hash_equals() in PHP."
+        ],
+        "before": "if expected_sig == received_sig:",
+        "after": "import hmac\nif hmac.compare_digest(expected_sig, received_sig):"
+    },
+    "ai-llm-output-unsafe-sink": {
+        "title": "Never Execute or Render Raw LLM Output Without Sandboxing / Sanitization (OWASP LLM05)",
+        "why": "Indirect Prompt Injection can force an LLM to output malicious code, destructive SQL, or XSS payloads; passing model output into exec(), SQL, or raw HTML leads to RCE/XSS.",
+        "steps": [
+            "Sanitize LLM HTML/Markdown output with DOMPurify before rendering.",
+            "Never call exec()/eval() on LLM output; use structured tool schemas or an isolated sandbox."
+        ],
+        "before": "exec(response.choices[0].message.content)",
+        "after": "# Parse structured JSON output against a strict schema instead of executing model text"
+    },
+    "supply-chain-python-setup-backdoor": {
+        "title": "Quarantine Malicious setup.py Install-Time Payload",
+        "why": "pip install executes setup.py immediately; obfuscated exec, remote downloaders, or credential exfiltration in setup.py are high-confidence PyPI malware signatures.",
+        "steps": [
+            "Do NOT run pip install on this package.",
+            "Inspect setup.py completely, verify package provenance/hash, and migrate to declarative pyproject.toml builds."
+        ],
+        "before": "# setup.py reading os.environ and posting to an external URL during install",
+        "after": "# Use declarative pyproject.toml without install-time network or obfuscated execution"
+    },
 }
+
+
+# CWE & OWASP Top 10 / OWASP LLM Top 10 mapping for SARIF, HTML Reports, --list-rules, and --explain
+RULE_METADATA: dict[str, dict[str, str]] = {
+    "sql-injection-risk": {"cwe": "CWE-89", "owasp": "A03:2021-Injection"},
+    "go-sql-injection": {"cwe": "CWE-89", "owasp": "A03:2021-Injection"},
+    "nosql-mass-assignment-req-body": {"cwe": "CWE-943", "owasp": "A03:2021-Injection"},
+    "ssti-template-injection": {"cwe": "CWE-1336", "owasp": "A03:2021-Injection"},
+    "os-system": {"cwe": "CWE-78", "owasp": "A03:2021-Injection"},
+    "subprocess-shell-true": {"cwe": "CWE-78", "owasp": "A03:2021-Injection"},
+    "js-child-process-exec": {"cwe": "CWE-78", "owasp": "A03:2021-Injection"},
+    "eval-exec": {"cwe": "CWE-94", "owasp": "A03:2021-Injection"},
+    "js-eval": {"cwe": "CWE-94", "owasp": "A03:2021-Injection"},
+    "js-new-function": {"cwe": "CWE-94", "owasp": "A03:2021-Injection"},
+    "ast-obfuscated-exec": {"cwe": "CWE-506", "owasp": "A08:2021-Software-Integrity"},
+    "js-obfuscated-exec": {"cwe": "CWE-506", "owasp": "A08:2021-Software-Integrity"},
+    "ast-dynamic-import": {"cwe": "CWE-470", "owasp": "A08:2021-Software-Integrity"},
+    "ast-env-exfiltration": {"cwe": "CWE-200", "owasp": "A08:2021-Software-Integrity"},
+    "ast-unsafe-deserialization": {"cwe": "CWE-502", "owasp": "A08:2021-Software-Integrity"},
+    "unsafe-yaml-load": {"cwe": "CWE-502", "owasp": "A08:2021-Software-Integrity"},
+    "yaml-unsafe-custom-tag": {"cwe": "CWE-502", "owasp": "A08:2021-Software-Integrity"},
+    "unsafe-binary-term-deserialization": {"cwe": "CWE-502", "owasp": "A08:2021-Software-Integrity"},
+    "php-unsafe-unserialize": {"cwe": "CWE-502", "owasp": "A08:2021-Software-Integrity"},
+    "ml-unsafe-torch-load": {"cwe": "CWE-502", "owasp": "LLM03:2025-Supply-Chain"},
+    "php-dynamic-include": {"cwe": "CWE-98", "owasp": "A03:2021-Injection"},
+    "zip-slip-tarfile-extract": {"cwe": "CWE-22", "owasp": "A01:2021-Broken-Access-Control"},
+    "js-xss-sink": {"cwe": "CWE-79", "owasp": "A03:2021-Injection"},
+    "nextjs-unsafe-svg-config": {"cwe": "CWE-79", "owasp": "A03:2021-Injection"},
+    "xml-xxe-unsafe-parser": {"cwe": "CWE-611", "owasp": "A05:2021-Security-Misconfiguration"},
+    "auth-jwt-no-verify": {"cwe": "CWE-347", "owasp": "A07:2021-Auth-Failures"},
+    "auth-jwt-hardcoded-secret": {"cwe": "CWE-798", "owasp": "A07:2021-Auth-Failures"},
+    "auth-weak-hash": {"cwe": "CWE-916", "owasp": "A02:2021-Cryptographic-Failures"},
+    "crypto-weak-cipher": {"cwe": "CWE-327", "owasp": "A02:2021-Cryptographic-Failures"},
+    "crypto-weak-prng-secret": {"cwe": "CWE-338", "owasp": "A02:2021-Cryptographic-Failures"},
+    "crypto-timing-attack-signature": {"cwe": "CWE-208", "owasp": "A02:2021-Cryptographic-Failures"},
+    "tls-verify-disabled": {"cwe": "CWE-295", "owasp": "A02:2021-Cryptographic-Failures"},
+    "go-tls-insecure-skip-verify": {"cwe": "CWE-295", "owasp": "A02:2021-Cryptographic-Failures"},
+    "tls-env-verify-disabled": {"cwe": "CWE-295", "owasp": "A02:2021-Cryptographic-Failures"},
+    "auth-cookie-insecure-flags": {"cwe": "CWE-1004", "owasp": "A05:2021-Security-Misconfiguration"},
+    "auth-cors-wildcard-app": {"cwe": "CWE-942", "owasp": "A05:2021-Security-Misconfiguration"},
+    "config-cors-wildcard-cred": {"cwe": "CWE-942", "owasp": "A05:2021-Security-Misconfiguration"},
+    "config-s3-public-acl": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-azure-blob-public": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-firestore-open": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-firebase-rtdb-open": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-supabase-rls-disabled": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-supabase-rls-permissive-write": {"cwe": "CWE-284", "owasp": "A01:2021-Broken-Access-Control"},
+    "config-docker-privileged": {"cwe": "CWE-250", "owasp": "A05:2021-Security-Misconfiguration"},
+    "docker-socket-mount": {"cwe": "CWE-250", "owasp": "A05:2021-Security-Misconfiguration"},
+    "docker-exposed-admin-port": {"cwe": "CWE-668", "owasp": "A05:2021-Security-Misconfiguration"},
+    "docker-copy-missing-dockerignore": {"cwe": "CWE-200", "owasp": "A05:2021-Security-Misconfiguration"},
+    "config-db-bind-all": {"cwe": "CWE-668", "owasp": "A05:2021-Security-Misconfiguration"},
+    "config-debug-true": {"cwe": "CWE-489", "owasp": "A05:2021-Security-Misconfiguration"},
+    "flask-debug-exposed": {"cwe": "CWE-489", "owasp": "A05:2021-Security-Misconfiguration"},
+    "django-insecure-prod-config": {"cwe": "CWE-16", "owasp": "A05:2021-Security-Misconfiguration"},
+    "express-static-root-exposure": {"cwe": "CWE-538", "owasp": "A01:2021-Broken-Access-Control"},
+    "k8s-cluster-admin-binding": {"cwe": "CWE-269", "owasp": "A01:2021-Broken-Access-Control"},
+    "k8s-host-namespace-escape": {"cwe": "CWE-250", "owasp": "A05:2021-Security-Misconfiguration"},
+    "k8s-insecure-container-security": {"cwe": "CWE-250", "owasp": "A05:2021-Security-Misconfiguration"},
+    "terraform-open-security-group": {"cwe": "CWE-284", "owasp": "A05:2021-Security-Misconfiguration"},
+    "terraform-iam-wildcard-admin": {"cwe": "CWE-269", "owasp": "A01:2021-Broken-Access-Control"},
+    "terraform-rds-publicly-accessible": {"cwe": "CWE-284", "owasp": "A05:2021-Security-Misconfiguration"},
+    "tauri-fs-scope-wildcard": {"cwe": "CWE-732", "owasp": "A01:2021-Broken-Access-Control"},
+    "firebase-client-key": {"cwe": "CWE-200", "owasp": "A05:2021-Security-Misconfiguration"},
+    "cloud-imds-v1-metadata": {"cwe": "CWE-918", "owasp": "A10:2021-SSRF"},
+    "electron-insecure-webpreferences": {"cwe": "CWE-94", "owasp": "A05:2021-Security-Misconfiguration"},
+    "tauri-csp-disabled": {"cwe": "CWE-693", "owasp": "A05:2021-Security-Misconfiguration"},
+    "android-insecure-config": {"cwe": "CWE-295", "owasp": "A05:2021-Security-Misconfiguration"},
+    "ios-ats-disabled": {"cwe": "CWE-319", "owasp": "A02:2021-Cryptographic-Failures"},
+    "wrangler-plaintext-secret": {"cwe": "CWE-798", "owasp": "A07:2021-Auth-Failures"},
+    "nextjs-server-secret-public-prefix": {"cwe": "CWE-200", "owasp": "A01:2021-Broken-Access-Control"},
+    "secret-logged-in-plaintext": {"cwe": "CWE-532", "owasp": "A09:2021-Logging-Failures"},
+    "supply-chain-npm-install-script": {"cwe": "CWE-506", "owasp": "A08:2021-Software-Integrity"},
+    "supply-chain-npm-install-script-review": {"cwe": "CWE-506", "owasp": "A08:2021-Software-Integrity"},
+    "supply-chain-python-setup-backdoor": {"cwe": "CWE-506", "owasp": "A08:2021-Software-Integrity"},
+    "supply-chain-curl-pipe-shell": {"cwe": "CWE-494", "owasp": "A08:2021-Software-Integrity"},
+    "supply-chain-gha-write-all": {"cwe": "CWE-269", "owasp": "A01:2021-Broken-Access-Control"},
+    "supply-chain-gha-script-injection": {"cwe": "CWE-78", "owasp": "A03:2021-Injection"},
+    "cicd-gha-pull-request-target-write": {"cwe": "CWE-829", "owasp": "A08:2021-Software-Integrity"},
+    "cicd-gha-unpinned-third-party-action": {"cwe": "CWE-829", "owasp": "A08:2021-Software-Integrity"},
+    "trojan-source-bidi-unicode": {"cwe": "CWE-1007", "owasp": "A08:2021-Software-Integrity"},
+    "webhook-unverified-payment": {"cwe": "CWE-345", "owasp": "A08:2021-Software-Integrity"},
+    "code-redos-evil-regex": {"cwe": "CWE-1333", "owasp": "A06:2021-Vulnerable-Components"},
+    "js-prototype-pollution-unsafe-merge": {"cwe": "CWE-1321", "owasp": "A03:2021-Injection"},
+    "ai-agent-poisoned-instructions": {"cwe": "CWE-77", "owasp": "LLM01:2025-Prompt-Injection"},
+    "ai-skill-binary-sideload": {"cwe": "CWE-427", "owasp": "LLM03:2025-Supply-Chain"},
+    "ai-llm-output-unsafe-sink": {"cwe": "CWE-94", "owasp": "LLM05:2025-Improper-Output-Handling"},
+    "mcp-insecure-http": {"cwe": "CWE-319", "owasp": "LLM06:2025-Excessive-Agency"},
+    "mcp-hardcoded-auth": {"cwe": "CWE-798", "owasp": "LLM02:2025-Sensitive-Info-Disclosure"},
+    "mcp-dangerous-args": {"cwe": "CWE-250", "owasp": "LLM06:2025-Excessive-Agency"},
+    "mcp-unpinned-npx": {"cwe": "CWE-829", "owasp": "LLM03:2025-Supply-Chain"},
+    "pdpa-thai-national-id": {"cwe": "CWE-359", "owasp": "A01:2021-Broken-Access-Control"},
+    "pdpa-credit-card": {"cwe": "CWE-359", "owasp": "A02:2021-Cryptographic-Failures"},
+    "pdpa-data-file": {"cwe": "CWE-359", "owasp": "A01:2021-Broken-Access-Control"},
+    "sensitive-infra-state-file": {"cwe": "CWE-312", "owasp": "A02:2021-Cryptographic-Failures"},
+    "sensitive-signing-key-file": {"cwe": "CWE-321", "owasp": "A02:2021-Cryptographic-Failures"},
+    "deploy-sensitive-file": {"cwe": "CWE-538", "owasp": "A01:2021-Broken-Access-Control"},
+    "env-in-git": {"cwe": "CWE-798", "owasp": "A07:2021-Auth-Failures"},
+    "env-not-ignored": {"cwe": "CWE-798", "owasp": "A05:2021-Security-Misconfiguration"},
+    "git-history-secret": {"cwe": "CWE-798", "owasp": "A07:2021-Auth-Failures"},
+    "upload-no-validation": {"cwe": "CWE-434", "owasp": "A04:2021-Insecure-Design"},
+    "adb-network": {"cwe": "CWE-284", "owasp": "A05:2021-Security-Misconfiguration"},
+}
+
+
+def _get_rule_metadata(rule_id: str) -> dict[str, str]:
+    """Return {'cwe': ..., 'owasp': ...} for any MurusGate rule ID (with smart prefix defaults)."""
+    if rule_id in RULE_METADATA:
+        return RULE_METADATA[rule_id]
+    if rule_id.startswith(("pip-vuln-", "npm-vuln-", "pub-vuln-", "uv-vuln-", "poetry-vuln-", "cargo-vuln-", "go-vuln-")):
+        return {"cwe": "CWE-1395", "owasp": "A06:2021-Vulnerable-Components"}
+    secret_ids = {r for r, *_ in SECRET_PATTERNS} | {"supabase-service-role-jwt", "gcp-service-account-json", "firebase-client-key"}
+    if rule_id in secret_ids:
+        return {"cwe": "CWE-798", "owasp": "A07:2021-Auth-Failures"}
+    return {}
+
+
+def _finding_fingerprint(finding: dict, root: Path) -> str:
+    """Compute a line-number-independent SHA-256 fingerprint for a finding (shared by SARIF & --baseline)."""
+    rule_id = str(finding.get("rule", "unknown"))
+    raw_loc = re.sub(r"\s+\(commit\s+[0-9a-f]+\)$", "", str(finding.get("location", ".")))
+    m_loc = re.match(r"^(.*):(\d+)$", raw_loc)
+    uri = m_loc.group(1) if m_loc else raw_loc
+    p_uri = Path(uri)
+    if p_uri.is_absolute():
+        try:
+            rel = str(p_uri.relative_to(root)).replace("\\", "/")
+            norm_uri = urllib.parse.quote(rel, safe="/")
+        except ValueError:
+            norm_uri = p_uri.as_uri()
+    else:
+        rel = uri.replace("\\", "/")
+        if rel.startswith("./"):
+            rel = rel[2:]
+        norm_uri = urllib.parse.quote(rel or ".", safe="/")
+    fp_src = f"{rule_id}|{norm_uri}|{finding.get('detail', '')}"
+    return hashlib.sha256(fp_src.encode("utf-8")).hexdigest()
+
+
+def _finding_line(finding: dict) -> int:
+    m = re.search(r":(\d+)$", str(finding.get("location", "")))
+    return int(m.group(1)) if m else 0
+
+
+def _baseline_fingerprints(findings: list[dict], root: Path) -> list[str]:
+    """Return one baseline key per finding, aligned with `findings`.
+
+    The key is the line-independent fingerprint plus an occurrence index within that fingerprint
+    (ordered by line). Identical findings in one file (e.g. two generic os.system() calls) therefore
+    get distinct keys: baselining one does not hide a second, NEW occurrence added later.
+    """
+    base = [_finding_fingerprint(f, root) for f in findings]
+    order = sorted(range(len(findings)), key=lambda k: (base[k], _finding_line(findings[k]), k))
+    keys = [""] * len(findings)
+    seen: dict[str, int] = {}
+    for k in order:
+        n = seen.get(base[k], 0)
+        seen[base[k]] = n + 1
+        keys[k] = f"{base[k]}:{n}"
+    return keys
+
+
+def write_baseline(out_path: Path, findings: list[dict], target: str) -> dict:
+    """Write a deterministic baseline file of finding fingerprints so teams can gate only NEW findings."""
+    root = Path(target).resolve()
+    eligible = [f for f in findings if f.get("severity") != "INFO" and f.get("rule") not in NON_SUPPRESSIBLE_RULES]
+    fps = sorted(set(_baseline_fingerprints(eligible, root)))
+    payload = {"version": 2, "tool": f"MurusGate {__version__}", "count": len(fps), "fingerprints": fps}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def load_baseline(baseline_path: Path) -> set[str]:
+    """Load baseline fingerprints from a MurusGate baseline JSON file."""
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("fingerprints"), list):
+        raise ValueError(f"Invalid MurusGate baseline file: {baseline_path}")
+    return {str(x) for x in data["fingerprints"] if isinstance(x, str)}
+
+
+def apply_baseline(findings: list[dict], baseline_fps: set[str], target: str) -> tuple[list[dict], int]:
+    """Filter out baseline-recorded findings while keeping NON_SUPPRESSIBLE_RULES always active."""
+    root = Path(target).resolve()
+    kept = []
+    hidden = 0
+    keys = _baseline_fingerprints(findings, root)
+    for f, key in zip(findings, keys):
+        if f.get("rule") in NON_SUPPRESSIBLE_RULES:
+            kept.append(f)
+            continue
+        if key in baseline_fps:
+            hidden += 1
+            continue
+        kept.append(f)
+    return kept, hidden
+
+
+def _format_text_findings(findings: list[dict], compact: bool = False) -> str:
+    """Format findings as crisp human-readable terminal text (respecting NO_COLOR)."""
+    if not findings:
+        return "[MurusGate] Clean — 0 findings."
+    lines_out = []
+    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    for f in sorted(findings, key=lambda x: (sev_order.get(x.get("severity", "INFO"), 9), x.get("location", ""))):
+        sev = f.get("severity", "INFO")
+        rule = f.get("rule", "unknown")
+        loc = f.get("location", ".")
+        detail = f.get("detail", "")
+        meta = _get_rule_metadata(rule)
+        cwe_tag = f" [{meta['cwe']}]" if meta.get("cwe") else ""
+        if compact:
+            lines_out.append(f"{sev:8s} {loc} {rule}{cwe_tag}: {detail}")
+        else:
+            lines_out.append(f"[{sev}]{cwe_tag} {rule} @ {loc}")
+            lines_out.append(f"  Detail: {detail}")
+            if f.get("advice"):
+                lines_out.append(f"  Advice: {f['advice']}")
+    return "\n".join(lines_out)
+
+
+def _list_all_rule_ids() -> list[str]:
+    """Return sorted list of all built-in MurusGate rule IDs."""
+    ids = set(REMEDIATION_PLAYBOOKS.keys()) | set(RULE_METADATA.keys())
+    ids.update(r for r, *_ in SECRET_PATTERNS)
+    ids.update(r for r, *_ in PYTHON_CODE_PATTERNS)
+    ids.update(r for r, *_ in JS_CODE_PATTERNS)
+    ids.update(r for r, *_ in COMMON_CODE_PATTERNS)
+    ids.update(r for r, *_ in CLOUD_CONFIG_PATTERNS)
+    return sorted(ids)
+
+
+def format_rule_explanation(rule_id: str) -> str | None:
+    """Return a clean terminal explanation + Before/After playbook for --explain RULE_ID."""
+    all_ids = set(_list_all_rule_ids())
+    if rule_id not in all_ids:
+        return None
+    meta = _get_rule_metadata(rule_id)
+    pb = REMEDIATION_PLAYBOOKS.get(rule_id)
+    out = [f"Rule: {rule_id}"]
+    if meta.get("cwe"):
+        out.append(f"CWE:   {meta['cwe']}")
+    if meta.get("owasp"):
+        out.append(f"OWASP: {meta['owasp']}")
+    if rule_id in NON_SUPPRESSIBLE_RULES:
+        out.append("Policy: NON-SUPPRESSIBLE (cannot be ignored via .aisecignore or --baseline)")
+    if pb:
+        out.append(f"\nTitle: {pb['title']}")
+        out.append(f"Why:   {pb['why']}")
+        out.append("\nRemediation Steps:")
+        for idx, step in enumerate(pb.get("steps", []), 1):
+            out.append(f"  {idx}. {step}")
+        if pb.get("before"):
+            out.append(f"\nBefore (Vulnerable):\n  " + pb["before"].replace("\n", "\n  "))
+        if pb.get("after"):
+            out.append(f"\nAfter (Recommended):\n  " + pb["after"].replace("\n", "\n  "))
+    else:
+        out.append("\nRemediation: Move secrets to environment variables / secret managers and rotate any exposed credentials.")
+    return "\n".join(out)
 
 
 def generate_remediation_report_html(findings: list[dict], target: str, out_path: Path | None = None) -> str:
@@ -2790,7 +5371,13 @@ def generate_remediation_report_html(findings: list[dict], target: str, out_path
         detail = f.get("detail", "")
         advice = f.get("advice", "")
         pb = REMEDIATION_PLAYBOOKS.get(rule)
+        meta = _get_rule_metadata(rule)
         sev_cls = sev.lower()
+        meta_tags = ""
+        if meta.get("cwe"):
+            meta_tags += f'<span class="f-loc">{html.escape(meta["cwe"])}</span>'
+        if meta.get("owasp"):
+            meta_tags += f'<span class="f-loc">{html.escape(meta["owasp"])}</span>'
 
         pb_html = ""
         if pb:
@@ -2813,6 +5400,7 @@ def generate_remediation_report_html(findings: list[dict], target: str, out_path
           <div class="f-head">
             <span class="badge {sev_cls}">{html.escape(sev)}</span>
             <span class="f-rule">{html.escape(rule)}</span>
+            {meta_tags}
             <code class="f-loc">{html.escape(loc)}</code>
           </div>
           <p class="f-detail">{html.escape(detail)}</p>
@@ -2948,6 +5536,12 @@ def generate_sarif_report(findings: list[dict], target: str, out_path: Path | No
                 help_md += "\n".join(f"{n}. {s}" for n, s in enumerate(pb["steps"], 1))
             else:
                 help_md += advice
+            meta = _get_rule_metadata(rule_id)
+            rule_tags = ["security"]
+            if meta.get("cwe"):
+                rule_tags.append(f"external/cwe/{meta['cwe'].lower()}")
+            if meta.get("owasp"):
+                rule_tags.append(f"owasp/{meta['owasp']}")
             rules_seen[rule_id] = {
                 "id": rule_id,
                 "name": _sarif_rule_name(rule_id),
@@ -2956,7 +5550,7 @@ def generate_sarif_report(findings: list[dict], target: str, out_path: Path | No
                 "help": {"text": (pb["why"] + " " + " ".join(pb["steps"])) if pb else advice, "markdown": help_md},
                 "helpUri": SARIF_HELP_URI,
                 "defaultConfiguration": {"level": level_map[sev]},
-                "properties": {"tags": ["security"], "precision": "high", "security-severity": SARIF_SECURITY_SEVERITY[sev]},
+                "properties": {"tags": rule_tags, "precision": "high", "security-severity": SARIF_SECURITY_SEVERITY[sev]},
             }
             rule_max_sev[rule_id] = sev
         elif sev_rank[sev] > sev_rank[rule_max_sev[rule_id]]:
@@ -3095,16 +5689,23 @@ def install_precommit_hook(target: str = ".") -> Path:
 
 CLI_USAGE = """Usage: ai-sec-scan [TARGET] [options]
 
-Scan TARGET (default: .) read-only and print findings as JSON.
+Scan TARGET (default: .) read-only and report findings.
 
 Options:
-  --fail-on SEV     Exit 1 if any finding is at or above SEV (CRITICAL, HIGH, MEDIUM, LOW, NONE)
-  --report PATH     Write a read-only HTML remediation report
-  --sarif PATH      Write a SARIF 2.1.0 report (GitHub Code Scanning)
-  --staged          Scan only files staged in Git (pre-commit mode)
-  --install-hook    Install the Git pre-commit gate into TARGET
-  -V, --version     Print the version and exit
-  -h, --help        Print this help and exit
+  --fail-on SEV          Exit 1 if any finding is at or above SEV (CRITICAL, HIGH, MEDIUM, LOW, NONE)
+  --report PATH          Write a read-only HTML remediation report
+  --sarif PATH           Write a SARIF 2.1.0 report (GitHub Code Scanning)
+  --staged               Scan only files staged in Git (pre-commit mode)
+  --diff BASE_REF        Scan only files changed since Git BASE_REF (e.g. origin/main)
+  --baseline PATH        Ignore findings recorded in a baseline file (gate only NEW issues)
+  --write-baseline PATH  Write current finding fingerprints to a baseline JSON file
+  --format FMT           Output format: json (pure JSON on stdout), text, or compact
+  --offline              Skip network CVE checks (OSV.dev & npm audit) for air-gapped/fast runs
+  --install-hook         Install the Git pre-commit gate into TARGET
+  --list-rules           List all built-in detection rules with CWE/OWASP tags and exit
+  --explain RULE_ID      Print remediation playbook & Before/After example for RULE_ID and exit
+  -V, --version          Print the version and exit
+  -h, --help             Print this help and exit
 
 Exit codes: 0 = passed, 1 = findings at/above --fail-on, 2 = usage or scan error (fail closed)."""
 
@@ -3113,9 +5714,14 @@ def main():
     args = sys.argv[1:]
     target = "."
     staged_only = False
+    diff_base = None
+    offline = False
     fail_on = None
     report_html_path = None
     sarif_out_path = None
+    baseline_path = None
+    write_baseline_path = None
+    out_format = None
     do_install_hook = False
 
     i = 0
@@ -3127,11 +5733,29 @@ def main():
         if a in ("--help", "-h"):
             print(CLI_USAGE)
             return
+        if a == "--list-rules":
+            for rid in _list_all_rule_ids():
+                meta = _get_rule_metadata(rid)
+                tags = " ".join(v for v in (meta.get("cwe"), meta.get("owasp")) if v)
+                print(f"{rid:42s} {tags}".rstrip())
+            return
+        if a == "--explain":
+            if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                print("[MurusGate] Option --explain requires a RULE_ID.", file=sys.stderr)
+                sys.exit(2)
+            exp = format_rule_explanation(args[i + 1].strip())
+            if exp is None:
+                print(f"[MurusGate] Unknown rule ID: {args[i + 1]} (use --list-rules to see available rules).", file=sys.stderr)
+                sys.exit(2)
+            print(exp)
+            return
         if a == "--staged":
             staged_only = True
+        elif a == "--offline":
+            offline = True
         elif a == "--install-hook":
             do_install_hook = True
-        elif a in ("--fail-on", "--report", "--sarif"):
+        elif a in ("--fail-on", "--report", "--sarif", "--diff", "--baseline", "--write-baseline", "--format"):
             if i + 1 >= len(args) or args[i + 1].startswith("-"):
                 print(f"[MurusGate] Option {a} requires a value.", file=sys.stderr)
                 sys.exit(2)
@@ -3140,8 +5764,16 @@ def main():
                 fail_on = val.upper()
             elif a == "--report":
                 report_html_path = val
-            else:
+            elif a == "--sarif":
                 sarif_out_path = val
+            elif a == "--diff":
+                diff_base = val
+            elif a == "--baseline":
+                baseline_path = val
+            elif a == "--write-baseline":
+                write_baseline_path = val
+            else:
+                out_format = val.lower()
             i += 1
         elif a.startswith("-"):
             print(f"[MurusGate] Unknown option: {a}", file=sys.stderr)
@@ -3152,6 +5784,12 @@ def main():
 
     if fail_on is not None and fail_on not in SEV_RANK and fail_on != "NONE":
         print(f"[MurusGate] Invalid --fail-on value: {fail_on}. Use CRITICAL, HIGH, MEDIUM, LOW, or NONE.", file=sys.stderr)
+        sys.exit(2)
+    if out_format is not None and out_format not in ("json", "text", "compact"):
+        print(f"[MurusGate] Invalid --format value: {out_format}. Use json, text, or compact.", file=sys.stderr)
+        sys.exit(2)
+    if staged_only and diff_base is not None:
+        print("[MurusGate] Cannot combine --staged with --diff.", file=sys.stderr)
         sys.exit(2)
 
     if do_install_hook:
@@ -3179,14 +5817,44 @@ def main():
             print(f"[MurusGate] --staged requires a Git repository: {target}", file=sys.stderr)
             sys.exit(2)
     try:
-        findings = scan_target(target, staged_only=staged_only)
+        findings = scan_target(target, staged_only=staged_only, diff_base=diff_base, offline=offline)
     except ValueError as e:
         print(f"[MurusGate] {e}", file=sys.stderr)
         sys.exit(2)
-    output = json.dumps(findings, ensure_ascii=False, indent=2)
-    print(output)
 
-    if not staged_only and (Path(__file__).parent / "dashboard.html").exists():
+    if write_baseline_path:
+        try:
+            bl = write_baseline(Path(write_baseline_path), findings, target)
+            print(f"[MurusGate] Baseline written ({bl['count']} fingerprints) to: {write_baseline_path}", file=sys.stderr)
+        except Exception as e:
+            print(f"[MurusGate] Failed to write baseline: {e}", file=sys.stderr)
+            sys.exit(2)
+
+    if baseline_path:
+        try:
+            bl_fps = load_baseline(Path(baseline_path))
+            findings, hidden_bl = apply_baseline(findings, bl_fps, target)
+            if hidden_bl:
+                findings.append({
+                    "severity": "INFO",
+                    "rule": "suppressed-findings",
+                    "location": str(baseline_path),
+                    "detail": f"{hidden_bl} baseline finding(s) suppressed via --baseline",
+                    "advice": "Only new findings not present in the baseline are enforced.",
+                })
+        except Exception as e:
+            print(f"[MurusGate] Invalid --baseline file '{baseline_path}': {e}", file=sys.stderr)
+            sys.exit(2)
+
+    output = json.dumps(findings, ensure_ascii=False, indent=2)
+    if out_format == "json":
+        print(output)
+    elif out_format in ("text", "compact"):
+        print(_format_text_findings(findings, compact=(out_format == "compact")))
+    else:
+        print(output)
+
+    if not staged_only and diff_base is None and (Path(__file__).parent / "dashboard.html").exists():
         report_path = Path(__file__).parent / "last_report.json"
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(output)
@@ -3194,13 +5862,17 @@ def main():
     crit = sum(1 for f in findings if f["severity"] == "CRITICAL")
     high = sum(1 for f in findings if f["severity"] == "HIGH")
     info = sum(1 for f in findings if f["severity"] == "INFO")
+    meta_stream = sys.stderr if out_format == "json" else sys.stdout
     if report_html_path:
         generate_remediation_report_html(findings, target, Path(report_html_path))
-        print(f"\n[MurusGate] Read-Only Remediation Report saved to: {report_html_path}")
+        print(f"\n[MurusGate] Read-Only Remediation Report saved to: {report_html_path}", file=meta_stream)
     if sarif_out_path:
         generate_sarif_report(findings, target, Path(sarif_out_path))
-        print(f"[MurusGate] SARIF 2.1.0 report saved to: {sarif_out_path}")
-    print(f"\nSummary: {len(findings)} findings (CRITICAL={crit}, HIGH={high}, INFO={info})")
+        print(f"[MurusGate] SARIF 2.1.0 report saved to: {sarif_out_path}", file=meta_stream)
+    if out_format != "json":
+        print(f"\nSummary: {len(findings)} findings (CRITICAL={crit}, HIGH={high}, INFO={info})")
+    else:
+        print(f"Summary: {len(findings)} findings (CRITICAL={crit}, HIGH={high}, INFO={info})", file=sys.stderr)
 
     if fail_on and fail_on in SEV_RANK:
         threshold = SEV_RANK[fail_on]

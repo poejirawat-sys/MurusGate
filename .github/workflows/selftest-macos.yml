@@ -1,0 +1,57 @@
+name: MurusGate Self-Test (macOS, weekly)
+
+# Hosted macOS runners are frequently queued for a long time, so macOS is tested on a weekly
+# schedule (Sunday 03:17 UTC, a low-traffic window) and on demand via "Run workflow",
+# instead of on every push. A long queue here never blocks pushes or pull requests.
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest-macos:
+    name: macos-15 / Python ${{ matrix.python }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (node24)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Configure Git identity for hook tests
+        shell: bash
+        run: |
+          git config --global user.name "murusgate-ci"
+          git config --global user.email "murusgate-ci@users.noreply.github.com"
+
+      - name: Release self-test
+        shell: bash
+        run: python aisec_selftest_release.py
+
+      - name: Sniper self-test (includes real symlink tests)
+        shell: bash
+        run: python aisec_selftest_sniper.py
+
+      - name: Guardrails self-test
+        shell: bash
+        run: python guardrails.py
+
+      - name: Self-scan with a local gitignored .env present
+        shell: bash
+        run: |
+          printf 'PLACEHOLDER=1\n' > .env
+          git check-ignore -q .env
+          python ai_sec_scan.py . --offline --fail-on HIGH

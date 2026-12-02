@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "murusgate"
-version = "1.1.0"
-description = "MurusGate: Local-first, zero-dependency, read-only pre-launch security gate with 98 Zero-FP Sniper rules & AI Guardrails"
+version = "1.2.0"
+description = "MurusGate: Local-first, zero-dependency, read-only pre-launch security gate with 135+ Zero-FP Sniper rules, CWE/OWASP & AI Guardrails"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

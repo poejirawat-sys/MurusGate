@@ -1,5 +1,5 @@
 name: 'MurusGate Security Gate'
-description: 'Local-first, zero-dependency, read-only pre-launch security gate with 98 Zero-FP Sniper rules & SARIF 2.1.0.'
+description: 'Local-first, zero-dependency, read-only pre-launch security gate with 135+ Zero-FP Sniper rules, CWE/OWASP & SARIF 2.1.0.'
 author: 'MurusGate'
 branding:
   icon: 'shield'
@@ -22,12 +22,24 @@ inputs:
     description: 'Optional output path for SARIF 2.1.0 report (for GitHub Code Scanning)'
     required: false
     default: ''
+  baseline:
+    description: 'Optional baseline JSON file path to ignore pre-existing findings and gate only new issues'
+    required: false
+    default: ''
+  diff-base:
+    description: 'Optional Git base ref (e.g. origin/main) to scan only files changed in this PR/branch'
+    required: false
+    default: ''
+  offline:
+    description: 'Set to true to skip network CVE lookups (OSV.dev / npm audit)'
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
   steps:
     - name: Set up Python
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (node24)
       with:
         python-version: '3.11'
 
@@ -38,6 +50,9 @@ runs:
         AISEC_FAIL_ON: ${{ inputs.fail-on }}
         AISEC_REPORT: ${{ inputs.report-path }}
         AISEC_SARIF: ${{ inputs.sarif-path }}
+        AISEC_BASELINE: ${{ inputs.baseline }}
+        AISEC_DIFF_BASE: ${{ inputs.diff-base }}
+        AISEC_OFFLINE: ${{ inputs.offline }}
         AISEC_ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -53,18 +68,68 @@ runs:
           NONE|CRITICAL|HIGH|MEDIUM|LOW) ;;
           *) echo "Error: invalid fail-on value '$AISEC_FAIL_ON'." >&2; exit 2 ;;
         esac
-        EXTRA_ARGS=()
+        EXTRA_ARGS=(--format json)
         if [ "$AISEC_FAIL_ON" != "NONE" ]; then
           EXTRA_ARGS+=(--fail-on "$AISEC_FAIL_ON")
         fi
         if [ -n "$AISEC_SARIF" ]; then
           EXTRA_ARGS+=(--sarif "$AISEC_SARIF")
         fi
-        "$PY" "$AISEC_ACTION_PATH/ai_sec_scan.py" "$AISEC_TARGET" --report "$AISEC_REPORT" "${EXTRA_ARGS[@]}"
+        if [ -n "$AISEC_BASELINE" ]; then
+          EXTRA_ARGS+=(--baseline "$AISEC_BASELINE")
+        fi
+        if [ -n "$AISEC_DIFF_BASE" ]; then
+          EXTRA_ARGS+=(--diff "$AISEC_DIFF_BASE")
+        fi
+        if [ "$AISEC_OFFLINE" = "true" ]; then
+          EXTRA_ARGS+=(--offline)
+        fi
+        SCAN_JSON="$(mktemp)"
+        trap 'rm -f "$SCAN_JSON"' EXIT
+        set +e
+        "$PY" "$AISEC_ACTION_PATH/ai_sec_scan.py" "$AISEC_TARGET" --report "$AISEC_REPORT" "${EXTRA_ARGS[@]}" > "$SCAN_JSON"
+        SCAN_RC=$?
+        set -e
+        cat "$SCAN_JSON"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -s "$SCAN_JSON" ]; then
+          "$PY" - "$SCAN_JSON" "$GITHUB_STEP_SUMMARY" <<'PYEOF'
+        import json, re, sys
+        from collections import Counter
+        try:
+            findings = json.load(open(sys.argv[1], encoding="utf-8"))
+        except Exception:
+            sys.exit(0)
+        if not isinstance(findings, list):
+            sys.exit(0)
+        counts = Counter(str(f.get("severity", "INFO")).upper() for f in findings)
+        lines = [
+            "## MurusGate Security Gate Summary",
+            "",
+            "| CRITICAL | HIGH | MEDIUM | LOW | INFO | Total |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"| {counts['CRITICAL']} | {counts['HIGH']} | {counts['MEDIUM']} | {counts['LOW']} | {counts['INFO']} | {len(findings)} |",
+            "",
+        ]
+        top = [f for f in findings if str(f.get("severity", "")).upper() in ("CRITICAL", "HIGH", "MEDIUM")][:15]
+        if top:
+            lines += ["### Top Findings", "", "| Severity | Rule | Location | Detail |", "| :--- | :--- | :--- | :--- |"]
+            def md(value, limit=160):
+                # Finding text can contain attacker-controlled file names / package names: flatten newlines
+                # and escape Markdown/HTML metacharacters so it cannot inject links, images, or table cells.
+                s = re.sub(r"[\r\n\t]+", " ", str(value))[:limit]
+                return re.sub(r"([\\`*_\[\]<>|#!~()])", r"\\\1", s)
+            for f in top:
+                sev = str(f.get("severity", "")).upper()
+                lines.append(f"| **{sev}** | {md(f.get('rule'), 80)} | {md(f.get('location'), 160)} | {md(f.get('detail'), 140)} |")
+        with open(sys.argv[2], "a", encoding="utf-8") as out:
+            out.write("\n".join(lines) + "\n")
+        PYEOF
+        fi
+        exit "$SCAN_RC"
 
     - name: Upload Read-Only Remediation Report
       if: always()
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
       with:
         name: murusgate-remediation-report
         path: ${{ inputs.report-path }}
