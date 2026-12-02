@@ -383,6 +383,7 @@ tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
 .b-CRITICAL { background: var(--red-soft); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }
 .b-HIGH { background: var(--amber-soft); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
 .b-MEDIUM { background: var(--blue-soft); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.35); }
+.b-LOW { background: rgba(20, 184, 166, 0.12); color: #5eead4; border: 1px solid rgba(20, 184, 166, 0.35); }
 .b-INFO { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
 .rule-code { font-size: 0.78rem; color: #e2e8f0; background: rgba(148, 163, 184, 0.12); padding: 0.15rem 0.45rem; border-radius: 5px; display: inline-block; }
 .loc-text { font-size: 0.78rem; color: #93c5fd; word-break: break-all; }
@@ -738,6 +739,7 @@ tbody tr:hover td { background: rgba(255, 255, 255, 0.02); }
         <button type="button" class="filter-btn" data-sev="CRITICAL">Critical</button>
         <button type="button" class="filter-btn" data-sev="HIGH">High</button>
         <button type="button" class="filter-btn" data-sev="MEDIUM">Medium</button>
+        <button type="button" class="filter-btn" data-sev="LOW">Low</button>
         <button type="button" class="filter-btn" data-sev="INFO">Info</button>
       </div>
       <input type="search" class="search-input" id="searchInput" placeholder="Search by rule, file, or detail...">
@@ -916,9 +918,10 @@ const IS_LOCAL_SERVER = (
   window.location.hostname === '127.0.0.1'
 );
 
-const SEV_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, INFO: 3 };
-const RULE_SCORE_CAP = { CRITICAL: 60, HIGH: 30, MEDIUM: 16, INFO: 0 };
-const SEV_WEIGHT = { CRITICAL: 20, HIGH: 10, MEDIUM: 2, INFO: 0 };
+// Must match SCORE_SEV_ORDER / SCORE_RULE_CAP / SCORE_SEV_WEIGHT in ai_sec_scan.py (checked by the self-tests).
+const SEV_ORDER = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
+const RULE_SCORE_CAP = { CRITICAL: 60, HIGH: 30, MEDIUM: 16, LOW: 5, INFO: 0 };
+const SEV_WEIGHT = { CRITICAL: 20, HIGH: 10, MEDIUM: 2, LOW: 1, INFO: 0 };
 
 function calculateSecurityScore(findings) {
   const byRule = Object.create(null);
@@ -937,9 +940,11 @@ function calculateSecurityScore(findings) {
   });
   return Math.max(0, Math.min(100, 100 - totalDeduction));
 }
+// Must match PROTECTED_FILENAMES in dashboard_server.py (checked by the self-tests).
 const PROTECTED_FILES = new Set([
-  'dashboard_server.py', 'ai_sec_scan.py', 'guardrails.py', 'dashboard.html',
-  'daily_scan.py', 'projects.json', 'requirements.txt', '.env', '.gitignore'
+  'dashboard_server.py', 'ai_sec_scan.py', 'guardrails.py', 'dashboard.html', 'daily_scan.py',
+  'projects.json', 'scan_history.json', 'requirements.txt', 'custom_rules.json', 'last_report.json',
+  'manifest.json', '.env', '.gitignore', '.aisecignore', '.aisecurityignore'
 ]);
 
 const MODULES = [
@@ -1099,8 +1104,10 @@ function sortFindingsBySeverity(list) {
 
 function canQuarantineFinding(item) {
   if (!item || !item.location) return false;
-  const NO_Q = ['scan-error', 'npm-vuln-', 'pip-vuln-', 'pub-vuln-', 'pip-unpinned', 'env-', 'git-history-secret',
-                'project-path-missing', 'dependency-scan-skipped', 'suppressed-findings'];
+  // Must match NON_QUARANTINE_RULE_PREFIXES in dashboard_server.py (checked by the self-tests).
+  const NO_Q = ['scan-error', 'npm-vuln-', 'pip-vuln-', 'pub-vuln-', 'uv-vuln-', 'poetry-vuln-', 'cargo-vuln-', 'go-vuln-',
+                'pip-unpinned', 'env-', 'git-history-secret', 'project-path-missing', 'dependency-scan-skipped',
+                'suppressed-findings', 'custom-rule-rejected'];
   if (NO_Q.some(p => String(item.rule || '').startsWith(p))) return false;
   const clean = String(item.location).replace(/:\d+$/, '');
   const base = clean.split(/[\\/]/).pop();
@@ -1427,7 +1434,7 @@ function renderTable() {
   }
 
   tb.innerHTML = filtered.map((x, idx) => {
-    const sev = ['CRITICAL', 'HIGH', 'MEDIUM', 'INFO'].includes(x.severity) ? x.severity : 'MEDIUM';
+    const sev = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'].includes(x.severity) ? x.severity : 'MEDIUM';
     const allowQ = canQuarantineFinding(x);
     const actionBtn = allowQ
       ? `<button type="button" class="btn btn-sm btn-amber q-trigger-btn" data-loc="${escapeHtml(x.location)}" data-rule="${escapeHtml(x.rule)}" data-sev="${escapeHtml(sev)}">Quarantine</button>`

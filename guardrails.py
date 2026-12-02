@@ -2,6 +2,7 @@ import base64
 import ipaddress
 import json
 import re
+import shlex
 import sys
 import unicodedata
 import urllib.parse
@@ -130,12 +131,12 @@ BLOCKED_OUTPUT_PATTERNS = [
     # US SSN with explicit context (ignores random 9-digit numbers without SSN context)
     r"(?i)\b(?:ssn|social\s+security(?:\s+number)?)\s*[:=#]?\s*(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b",
     # AI Markdown / HTML image exfiltration (allows Shields.io & imgix; blocks encoded exfil, HTML <img>, reference-style, and base64 path segments)
-    # A purely numeric value of up to 32 digits (cache-buster / timestamp such as ?v=1700000000123) is allowed;
+    # A purely numeric value of up to 20 digits (cache-buster / timestamp such as ?v=1700000000123) is allowed;
     # anything longer, or containing letters/symbols, is still treated as possible encoded exfiltration.
-    r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+[?&][A-Za-z0-9_.-]+=(?!\d{20,32}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{20,}",
+    r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+[?&][A-Za-z0-9_.-]+=(?!\d{20}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{20,}",
     r"(?i)!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]+\?[^)\s]*(?:secret|token|key|pass|data|exfil|leak|prompt|history|session|cookie)=",
     r"(?i)<img\b[^>]*\bsrc\s*=\s*[\"']?https?://[^\"'\s>]+\?[^\"'\s>]{8,}",
-    r"(?im)^\s*\[[^\]]+\]:\s*https?://\S+\?\S*=(?!\d{16,32}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{16,}",
+    r"(?im)^\s*\[[^\]]+\]:\s*https?://\S+\?\S*=(?!\d{16,20}(?![A-Za-z0-9+/=%_-]))[A-Za-z0-9+/=%_-]{16,}",
     r"!\[[^\]\n]{0,512}\]\(\s*https?://[^)\s]*/(?=[A-Za-z0-9_-]{40,})(?=[^/\)\n]{0,256}[A-Z])(?=[^/\)\n]{0,256}[a-z])(?=[^/\)\n]{0,256}\d)[A-Za-z0-9_-]{40,}",
 ]
 
@@ -155,6 +156,18 @@ _IBAN_LENGTHS = {
     "PT": 25, "QA": 29, "RO": 24, "SM": 27, "SA": 24, "RS": 22, "SK": 24, "SI": 19,
     "ES": 24, "SE": 24, "CH": 21, "TN": 24, "TR": 26, "AE": 23, "GB": 22, "VG": 24,
 }
+
+
+_EPOCH_MS_CONTEXT_RE = re.compile(
+    r"(?i)(?:time|date|when|epoch|millis|_at\b|At\b|\bts\b|created|updated|modified|expires?|expiry|timestamp|lastmod|mtime)"
+)
+
+
+def _looks_like_epoch_ms(raw: str, line: str) -> bool:
+    """Same rule as ai_sec_scan._looks_like_epoch_ms: 13 digits in 2001..2100 with a time-like key on the line."""
+    if not raw.isdigit() or len(raw) != 13:
+        return False
+    return 1_000_000_000_000 <= int(raw) <= 4_102_444_800_000 and bool(_EPOCH_MS_CONTEXT_RE.search(line))
 
 
 def _is_valid_thai_id(raw: str) -> bool:
@@ -218,6 +231,21 @@ def _matches_blocked_input(text: str) -> bool:
     return False
 
 
+def _iter_b64_candidates(raw: str):
+    """Yield Base64 candidates from the raw text and from a folded copy (zero-width removed, NFKC), so
+    fullwidth or invisible-character-split Base64 is decoded too. Each distinct candidate is yielded once."""
+    seen = set()
+    sources = [raw]
+    folded = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", raw))
+    if folded != raw:
+        sources.append(folded)
+    for src in sources:
+        for m in _B64_CANDIDATE_RE.finditer(src):
+            if m.group(0) not in seen:
+                seen.add(m.group(0))
+                yield m
+
+
 def check_input(user_message: str) -> tuple[bool, str]:
     raw = str(user_message)
     if len(raw) > MAX_GUARDRAILS_LEN:
@@ -230,7 +258,7 @@ def check_input(user_message: str) -> tuple[bool, str]:
     # no count or length cap (decoy tokens or a padded >512-char payload must not hide the real one), and
     # candidates are taken from the full text so long runs are never split at a misaligned window edge.
     # Total decoded size is bounded by the input size, so the work stays linear.
-    for m in _B64_CANDIDATE_RE.finditer(raw):
+    for m in _iter_b64_candidates(raw):
         core = m.group(0).rstrip("=")
         if len(core) % 4 == 1:
             continue
@@ -257,10 +285,10 @@ def _redact_normalized(safe: str) -> tuple[bool, str]:
             found = True
             safe = re.sub(pattern, "***REDACTED***", safe)
 
-    def _redact_if(validator):
+    def _redact_if(validator, pass_match=False):
         def _inner(m):
             nonlocal found
-            if validator(m.group(0)):
+            if validator(m if pass_match else m.group(0)):
                 found = True
                 return "***REDACTED***"
             return m.group(0)
@@ -269,7 +297,16 @@ def _redact_normalized(safe: str) -> tuple[bool, str]:
     safe = _JWT_CANDIDATE_RE.sub(_redact_if(_is_supabase_service_role_jwt), safe)
     safe = _CARD_CANDIDATE_RE.sub(_redact_if(_is_valid_luhn), safe)
     safe = _IBAN_CANDIDATE_RE.sub(_redact_if(_is_valid_iban), safe)
-    safe = _THAI_ID_CANDIDATE_RE.sub(_redact_if(_is_valid_thai_id), safe)
+
+    def _thai_id_not_timestamp(m):
+        # A 13-digit millisecond timestamp next to a time-like key ("created_at": 1764000000006) is not an ID.
+        # `safe` here is still the string being substituted, so m's offsets index into it.
+        line_start = safe.rfind("\n", 0, m.start()) + 1
+        line_end = safe.find("\n", m.end())
+        line = safe[line_start: line_end if line_end != -1 else len(safe)]
+        return _is_valid_thai_id(m.group(0)) and not _looks_like_epoch_ms(m.group(0), line)
+
+    safe = _THAI_ID_CANDIDATE_RE.sub(_redact_if(_thai_id_not_timestamp, pass_match=True), safe)
     return found, safe
 
 
@@ -285,7 +322,6 @@ _METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata", "1
 
 # Destructive shell detection. A blocklist can never be complete, so callers should still prefer an
 # allowlist of permitted commands; these patterns cover the common real-world forms.
-_SHELL_RM_RE = re.compile(r"\brm\s+((?:(?:-[A-Za-z]+|--[a-z-]+)\s+)+)(\S+)")
 _SHELL_PIPE_EXEC_RE = re.compile(
     r"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]{1,300}\|\s*(?:sudo\s+)?"
     r"(?:(?:ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php|iex|invoke-expression)\b"
@@ -298,11 +334,39 @@ _SHELL_MISC_RE = re.compile(
 _RM_DANGEROUS_TARGETS = {"/", "/*", "~", "~/", "~/*", "*", ".", "./", "./*", "$HOME", "${HOME}", "$HOME/", "/home", "/root", "/etc", "/usr", "/var"}
 
 
+_SHELL_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n`]|\$\(")
+
+
+def _rm_segment_is_dangerous(segment: str) -> bool:
+    """Parse one simple command like rm(1) does: options may appear anywhere before `--`, and EVERY operand
+    is checked (so `rm -rf build /etc` and `rm /etc -rf` are both caught)."""
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError:
+        tokens = segment.split()
+    idx = next((i for i, t in enumerate(tokens) if t == "rm" or t.endswith("/rm")), None)
+    if idx is None or (idx > 0 and tokens[idx - 1] == "git"):  # `git rm` only changes the index / tracked files
+        return False
+    recursive = no_preserve_root = end_of_opts = False
+    operands = []
+    for t in tokens[idx + 1:]:
+        if not end_of_opts and t == "--":
+            end_of_opts = True
+        elif not end_of_opts and t.startswith("--"):
+            recursive = recursive or t == "--recursive"
+            no_preserve_root = no_preserve_root or t == "--no-preserve-root"
+        elif not end_of_opts and t.startswith("-") and len(t) > 1:
+            recursive = recursive or "r" in t[1:] or "R" in t[1:]
+        else:
+            operands.append(t)
+    if not recursive:
+        return False
+    return no_preserve_root or any(o in _RM_DANGEROUS_TARGETS or (o.rstrip("/") or "/") in _RM_DANGEROUS_TARGETS for o in operands)
+
+
 def _is_destructive_shell(cmd: str) -> bool:
-    for m in _SHELL_RM_RE.finditer(cmd):
-        opts, target = m.group(1), m.group(2).strip("'\"")
-        recursive = bool(re.search(r"(?:^|\s)-[A-Za-z]*[rR]|--recursive\b", opts))
-        if recursive and (target in _RM_DANGEROUS_TARGETS or "--no-preserve-root" in opts):
+    for segment in _SHELL_SEGMENT_SPLIT_RE.split(cmd):
+        if re.search(r"(?:^|[\s/])rm\b", segment) and _rm_segment_is_dangerous(segment):
             return True
     return bool(_SHELL_PIPE_EXEC_RE.search(cmd) or _SHELL_MISC_RE.search(cmd))
 
@@ -339,6 +403,12 @@ def _parse_legacy_ipv4(host: str):
     return ipaddress.IPv4Address(num)
 
 
+_LOOPBACK_DNS_NAMES = ("localtest.me", "lvh.me", "vcap.me", "lacolhost.com", "localh.st")
+_WILDCARD_IP_DNS = ("nip.io", "sslip.io", "xip.io", "traefik.me", "local.gd", "backname.io")
+# A dotted or dashed IPv4 written as whole labels inside a hostname (127.0.0.1.nip.io, ip-10-0-0-5.example).
+_EMBEDDED_IPV4_RE = re.compile(r"(?<![0-9])(?:\d{1,3}[.-]){3}\d{1,3}(?![0-9])")
+
+
 def _ip_is_internal(ip) -> bool:
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
@@ -359,6 +429,18 @@ def _is_ssrf_url(url: str) -> str | None:
         return None
     if host in _METADATA_HOSTS or host.endswith((".internal", ".local", ".localhost")):
         return f"blocked internal/metadata host '{host}'"
+    # Public wildcard-DNS names that resolve to an IP written inside the name (127.0.0.1.nip.io,
+    # 10-0-0-1.sslip.io) or always to loopback (localtest.me). No DNS lookup is done (offline, no TOCTOU);
+    # callers that fetch arbitrary hosts should still pin the resolved IP.
+    if host in _LOOPBACK_DNS_NAMES or host.endswith(tuple("." + d for d in _LOOPBACK_DNS_NAMES + _WILDCARD_IP_DNS)):
+        return f"blocked wildcard-DNS host '{host}' (resolves to a loopback or embedded IP)"
+    for m_emb in _EMBEDDED_IPV4_RE.finditer(host):
+        try:
+            emb_ip = ipaddress.ip_address(m_emb.group(0).replace("-", "."))
+        except ValueError:
+            continue
+        if _ip_is_internal(emb_ip):
+            return f"blocked host '{host}' embedding private/loopback IP {emb_ip}"
     ip = None
     try:
         ip = ipaddress.ip_address(host)
@@ -479,6 +561,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.2.3) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.2.4) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")

@@ -13,11 +13,14 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-BASE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
-if str(BASE) not in sys.path:
-    sys.path.insert(0, str(BASE))
+CODE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
 
 import ai_sec_scan
+
+# Same data folder as dashboard_server.py (AISEC_HOME for pip installs), so both read the same projects.json/.env.
+BASE = ai_sec_scan.user_data_dir(CODE_DIR)
 
 PROJECTS_FILE = BASE / "projects.json"
 
@@ -55,10 +58,31 @@ def load_projects():
     return default
 
 
+TELEGRAM_MAX_CHARS = 4000  # Telegram rejects messages over 4096 characters; keep a margin
+
+
+def fit_telegram_message(message: str, limit: int = TELEGRAM_MAX_CHARS) -> str:
+    """Cut a long alert at a line boundary and say how many lines were left out (full text is in the console)."""
+    if len(message) <= limit:
+        return message
+    lines = message.split("\n")
+    kept, size = [], 0
+    reserve = 80  # room for the truncation note
+    for line in lines:
+        if size + len(line) + 1 > limit - reserve:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    if not kept:  # a single huge line
+        return message[: limit - reserve] + "\n... (truncated; see the console log for the full report)"
+    return "\n".join(kept) + f"\n... (truncated: {len(lines) - len(kept)} more line(s); see the console log for the full report)"
+
+
 def send_telegram(message):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("[info] Skipping Telegram alert (TELEGRAM_TOKEN / TELEGRAM_CHAT_ID not set in .env)")
         return
+    message = fit_telegram_message(message)
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     data = {"chat_id": TELEGRAM_CHAT_ID, "text": message}

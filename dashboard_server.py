@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import site
 import sys
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -33,13 +34,21 @@ if str(RESOURCE_DIR) not in sys.path:
 import ai_sec_scan
 import guardrails
 
-if "site-packages" in str(RESOURCE_DIR):
-    BASE = Path(os.environ.get("AISEC_HOME", Path.home() / ".murusgate"))
-    BASE.mkdir(parents=True, exist_ok=True)
+# pip installs keep user data (projects.json, .env, reports) in AISEC_HOME, shared with daily_scan.py.
+BASE = ai_sec_scan.user_data_dir(BASE)
+
+MAX_JSON_BODY = 65536
+
+
+class RequestBodyTooLarge(ValueError):
+    """Raised when a JSON request body exceeds MAX_JSON_BODY (answered with HTTP 413)."""
 
 
 def _find_html() -> Path:
-    for c in (RESOURCE_DIR / "dashboard.html", Path(sys.prefix) / "share" / "murusgate" / "dashboard.html"):
+    candidates = [RESOURCE_DIR / "dashboard.html", Path(sys.prefix) / "share" / "murusgate" / "dashboard.html"]
+    if site.USER_BASE:  # pip install --user puts data-files under the user base, not sys.prefix
+        candidates.append(Path(site.USER_BASE) / "share" / "murusgate" / "dashboard.html")
+    for c in candidates:
         if c.exists():
             return c
     return RESOURCE_DIR / "dashboard.html"
@@ -76,12 +85,17 @@ NON_QUARANTINE_RULE_PREFIXES = (
     "npm-vuln-",
     "pip-vuln-",
     "pub-vuln-",
+    "uv-vuln-",
+    "poetry-vuln-",
+    "cargo-vuln-",
+    "go-vuln-",
     "pip-unpinned",
     "env-",
     "git-history-secret",
     "project-path-missing",
     "dependency-scan-skipped",
     "suppressed-findings",
+    "custom-rule-rejected",
 )
 
 HOST = "127.0.0.1"
@@ -129,22 +143,8 @@ def _load_telegram_env() -> dict[str, str]:
 
 
 def _calc_score(findings: list[dict]) -> int:
-    sev_weight = {"CRITICAL": 20, "HIGH": 10, "MEDIUM": 2, "INFO": 0}
-    rule_cap = {"CRITICAL": 60, "HIGH": 30, "MEDIUM": 16, "INFO": 0}
-    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
-    by_rule = {}
-    for f in findings:
-        rule = str(f.get("rule", "unknown"))
-        sev = f.get("severity", "MEDIUM")
-        if sev not in sev_weight:
-            sev = "MEDIUM"
-        if rule not in by_rule:
-            by_rule[rule] = {"sev": sev, "pts": 0}
-        by_rule[rule]["pts"] += sev_weight[sev]
-        if sev_order[sev] < sev_order[by_rule[rule]["sev"]]:
-            by_rule[rule]["sev"] = sev
-    deduction = sum(min(v["pts"], rule_cap[v["sev"]]) for v in by_rule.values())
-    return max(0, min(100, 100 - deduction))
+    """Same score as the CLI HTML report and dashboard.html (single implementation in ai_sec_scan)."""
+    return ai_sec_scan.security_score(findings)
 
 
 def _read_json_file(path: Path, default):
@@ -557,7 +557,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if length <= 0 or length > 65536:
+        if length > MAX_JSON_BODY:
+            # Never treat an oversized body as empty: the guardrails playground would report "Clean" for text it never checked.
+            raise RequestBodyTooLarge(f"Request body too large ({length} bytes; limit {MAX_JSON_BODY // 1024} KB).")
+        if length <= 0:
             return {}
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8", errors="replace"))
@@ -569,6 +572,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return handler()
         except (BrokenPipeError, ConnectionResetError):
             return None
+        except RequestBodyTooLarge as e:
+            return self._json({"error": str(e)}, status=413)
         except Exception as e:
             print(f"[server error] {self.command} {urlparse(self.path).path}: {type(e).__name__}: {e}")
             try:
@@ -762,6 +767,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     ok, result = guardrails.check_input(text)
                 return self._json({"ok": ok, "mode": mode, "result": result})
+            except RequestBodyTooLarge as e:
+                return self._json({"error": str(e)}, status=413)
             except Exception as e:
                 return self._json({"error": str(e)}, status=400)
 

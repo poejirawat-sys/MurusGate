@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 SKIP_DIRS = {
     ".git",
@@ -542,6 +542,13 @@ def _parse_go_sum(lock_path: Path) -> list[tuple[str, str]]:
     return pkgs
 
 
+def _rls_table_key(raw_name: str) -> str:
+    """Normalize a SQL table name for RLS tracking: drop quotes and the default `public.` schema, so
+    "public"."users", public.users and users are one table (other schemas such as auth.users stay distinct)."""
+    name = raw_name.replace('"', '').lower()
+    return name[len("public."):] if name.startswith("public.") else name
+
+
 def _has_catastrophic_backtracking(pattern: str) -> bool:
     """Linear-time structural regex analyzer for ReDoS nested quantifiers & overlapping alternations (tuned for low false positives)."""
     if not pattern or len(pattern) > 1000:
@@ -954,7 +961,45 @@ def _group_npm_audit_vulnerabilities(vulns: dict) -> list[dict]:
     return list(root_groups.values())
 
 
-def _load_custom_rules(root_path: Path) -> list[dict]:
+# Security score (0-100), shared by the HTML report, dashboard_server.py and dashboard.html (keep in sync).
+# Each rule deducts weight x occurrences, capped per rule at the cap of its worst severity.
+SCORE_SEV_WEIGHT = {"CRITICAL": 20, "HIGH": 10, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+SCORE_RULE_CAP = {"CRITICAL": 60, "HIGH": 30, "MEDIUM": 16, "LOW": 5, "INFO": 0}
+SCORE_SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+
+def security_score(findings: list[dict]) -> int:
+    """Return the 0-100 security score. Unknown severities count as MEDIUM."""
+    by_rule: dict[str, list] = {}
+    for f in findings:
+        sev = f.get("severity", "MEDIUM")
+        if sev not in SCORE_SEV_WEIGHT:
+            sev = "MEDIUM"
+        entry = by_rule.setdefault(str(f.get("rule", "unknown")), [sev, 0])
+        entry[1] += SCORE_SEV_WEIGHT[sev]
+        if SCORE_SEV_ORDER[sev] < SCORE_SEV_ORDER[entry[0]]:
+            entry[0] = sev
+    deduction = sum(min(pts, SCORE_RULE_CAP[sev]) for sev, pts in by_rule.values())
+    return max(0, min(100, 100 - deduction))
+
+
+def user_data_dir(code_dir: Path) -> Path:
+    """Folder for projects.json, .env and reports used by dashboard_server.py and daily_scan.py: next to the
+    code for a source checkout or frozen exe, or AISEC_HOME (default ~/.murusgate) for a pip install."""
+    norm = str(code_dir).replace("\\", "/").lower()
+    if "site-packages" in norm or "dist-packages" in norm:
+        data_dir = Path(os.environ.get("AISEC_HOME", Path.home() / ".murusgate"))
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return data_dir
+    return code_dir
+
+
+CUSTOM_RULE_MAX_PATTERN_LEN = 1000
+
+
+def _load_custom_rules(root_path: Path, rejected: list | None = None) -> list[dict]:
+    """Load custom_rules.json rules. Patterns that are too long or prone to catastrophic backtracking (ReDoS)
+    are skipped and reported through `rejected` as (rule, reason), so a rule file cannot hang the scan."""
     rules = []
     tool_dir = Path(sys.executable).parent.resolve() if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
     search_dirs = [tool_dir]
@@ -976,6 +1021,11 @@ def _load_custom_rules(root_path: Path) -> list[dict]:
                     if not rname or not pat or rname in seen:
                         continue
                     re.compile(pat)  # validate regex
+                    if len(pat) > CUSTOM_RULE_MAX_PATTERN_LEN or _has_catastrophic_backtracking(pat):
+                        if rejected is not None:
+                            rejected.append((rname, "pattern is too long" if len(pat) > CUSTOM_RULE_MAX_PATTERN_LEN
+                                             else "pattern can backtrack catastrophically (ReDoS)"))
+                        continue
                     seen.add(rname)
                     rules.append({
                         "rule": rname,
@@ -1732,8 +1782,11 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
     _assert_safe_project_scope(root_path)
     _resolved_dir.cache_clear()  # never reuse directory resolutions from a previous scan (dashboard process)
     findings = []
+    # (rule, location) -> findings with that key, so dedup and lookups stay O(1) on large repositories.
+    findings_by_rule_loc: dict[tuple[str, str], list[dict]] = {}
     ignore_entries = _load_ignore_rules(root_path)
-    custom_rules = _load_custom_rules(root_path)
+    rejected_custom_rules: list[tuple[str, str]] = []
+    custom_rules = _load_custom_rules(root_path, rejected_custom_rules)
 
     # Internal check
     is_git_repo = False
@@ -1786,16 +1839,26 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 if ctx_tag:
                     sev = _downgrade_for_dev(sev)
                     detail = f"{ctx_tag} {detail}"
-        if any(f.get("rule") == rule and f.get("location") == loc and f.get("detail") == detail for f in findings):
+        bucket = findings_by_rule_loc.setdefault((rule, loc), [])
+        if any(f.get("detail") == detail for f in bucket):
             return
-        findings.append(
-            {
-                "severity": sev,
-                "rule": rule,
-                "location": loc,
-                "detail": detail,
-                "advice": advice,
-            }
+        item = {
+            "severity": sev,
+            "rule": rule,
+            "location": loc,
+            "detail": detail,
+            "advice": advice,
+        }
+        findings.append(item)
+        bucket.append(item)
+
+    for rej_name, rej_reason in rejected_custom_rules:
+        add(
+            "INFO",
+            "custom-rule-rejected",
+            "custom_rules.json",
+            f"Custom rule '{rej_name}' was not loaded: {rej_reason}.",
+            "Rewrite the pattern without nested quantifiers or overlapping alternations (e.g. ([a-z]+)+), keep it under 1000 characters.",
         )
 
     def scan_python_ast(text, rel_loc, lines, tree=None):
@@ -2345,14 +2408,12 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 if f in ("execute", "executemany") and o is not None and sub.args:
                     a0 = sub.args[0]
                     origin_ln = sql_origin_lines.get((rel_loc, a0.id)) if isinstance(a0, ast.Name) else None
-                    already_at_origin = origin_ln is not None and any(
-                        x.get("rule") == "sql-injection-risk" and x.get("location") == f"{rel_loc}:{origin_ln}"
-                        for x in findings
+                    already_at_origin = origin_ln is not None and bool(
+                        findings_by_rule_loc.get(("sql-injection-risk", f"{rel_loc}:{origin_ln}"))
                     )
                     if ((isinstance(a0, ast.Name) and a0.id in sql_tainted) or _expr_is_sql_dynamic(a0, user_tainted)) and not already_at_origin:
-                        if ("sql-injection-risk", ln_c) not in seen_rules and not any(
-                            x.get("rule") == "sql-injection-risk" and x.get("location") == f"{rel_loc}:{ln_c}"
-                            for x in findings
+                        if ("sql-injection-risk", ln_c) not in seen_rules and not findings_by_rule_loc.get(
+                            ("sql-injection-risk", f"{rel_loc}:{ln_c}")
                         ):
                             seen_rules.add(("sql-injection-risk", ln_c))
                             add(
@@ -2371,11 +2432,10 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         if f == "render_template_string":
                             loc_ssti = f"{rel_loc}:{ln_c}"
                             upgraded = False
-                            for existing in findings:
-                                if existing.get("rule") == "ssti-template-injection" and existing.get("location") == loc_ssti:
-                                    existing["severity"] = "HIGH"
-                                    existing["detail"] = "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336)."
-                                    upgraded = True
+                            for existing in findings_by_rule_loc.get(("ssti-template-injection", loc_ssti), []):
+                                existing["severity"] = "HIGH"
+                                existing["detail"] = "Tainted user input flows into render_template_string() (Server-Side Template Injection, CWE-1336)."
+                                upgraded = True
                             if not upgraded and ("ssti-template-injection", ln_c) not in seen_rules:
                                 seen_rules.add(("ssti-template-injection", ln_c))
                                 add(
@@ -2759,8 +2819,14 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                         f"Flutter/Dart package '{pkg_name}=={pkg_ver}': vulnerable ({', '.join(ids)}) — {url}",
                         f"Upgrade {pkg_name} in pubspec.yaml and run flutter pub upgrade.",
                     )
-            except Exception:
-                pass
+            except Exception as e:
+                add(
+                    "INFO",
+                    "dependency-scan-skipped",
+                    f"{rel_lock}:1",
+                    f"Pub CVE check skipped ({type(e).__name__}) — offline or OSV API unreachable.",
+                    "Re-run the scan when online.",
+                )
 
     def scan_extra_lockfiles():
         """Pure-Python OSV.dev CVE checks for uv.lock, poetry.lock, Cargo.lock, and go.sum."""
@@ -3106,13 +3172,13 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                     continue
                 m_en = re.search(r'(?i)\bALTER\s+TABLE\s+(?:ONLY\s+)?([\w.\"]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY\b', line)
                 if m_en:
-                    # Drop every quote so "public"."users", public.users and "public".users are one table.
-                    table_last_state[m_en.group(1).replace('"', '').lower()] = ("ENABLE", i)
+                    # "public"."users", public.users and users are one table (see _rls_table_key).
+                    table_last_state[_rls_table_key(m_en.group(1))] = ("ENABLE", i, "")
                     continue
                 m_dis = re.search(r'(?i)\bALTER\s+TABLE\s+(?:ONLY\s+)?([\w.\"]+)\s+DISABLE\s+ROW\s+LEVEL\s+SECURITY\b', line)
                 if m_dis:
-                    table_last_state[m_dis.group(1).replace('"', '').lower()] = ("DISABLE", i)
-            for tbl, (state, line_no) in table_last_state.items():
+                    table_last_state[_rls_table_key(m_dis.group(1))] = ("DISABLE", i, m_dis.group(1).replace('"', '').lower())
+            for _key, (state, line_no, tbl) in table_last_state.items():
                 if state == "DISABLE":
                     sev_sql = "INFO" if is_down else "CRITICAL"
                     add(
@@ -5709,7 +5775,7 @@ def generate_remediation_report_html(findings: list[dict], target: str, out_path
     high = sum(1 for f in findings if f.get("severity") == "HIGH")
     med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
     info = sum(1 for f in findings if f.get("severity") in ("LOW", "INFO"))
-    score = max(0, 100 - crit * 20 - high * 10 - med * 3)
+    score = security_score(findings)
     grade = "SECURE" if crit == 0 and high == 0 else ("HIGH RISK" if crit == 0 else "CRITICAL ACTION REQUIRED")
     grade_color = "#047857" if crit == 0 and high == 0 else ("#B45309" if crit == 0 else "#B91C1C")
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

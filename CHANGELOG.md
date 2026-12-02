@@ -2,6 +2,31 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## v1.2.4 (2026-12-03) — Second External Review Fixes
+
+Fixes for issues confirmed from a second external code review. Each fix has a regression test (`V124-*` in `aisec_selftest_sniper.py`). Scanner detection rules are unchanged except where noted.
+
+### Guardrails
+- **Destructive shell:** `rm` is parsed like rm(1): options may appear anywhere and every operand is checked, so `rm -rf build /etc` and `rm /etc -rf` are blocked. `rm -rf ./build`, `rm -rf node_modules` and `git rm -r --cached .` are allowed.
+- **SSRF:** hosts on public wildcard-DNS services (`127.0.0.1.nip.io`, `10-0-0-1.sslip.io`, `localtest.me`, …) and hostnames that embed a private or loopback IPv4 are blocked. No DNS lookup is made; callers that fetch arbitrary hosts should still pin the resolved IP.
+- **Encoded prompt injection:** Base64 written in fullwidth characters, or split by zero-width characters, is decoded and checked.
+- **PII redaction:** a 13-digit millisecond timestamp next to a time-like key (`"created_at": 1764000000006`) is no longer redacted as a Thai national ID (same rule the scanner already used).
+- **Image exfiltration:** the numeric cache-buster exemption added in v1.2.3 is tightened from 32 to 20 digits.
+
+### Scanner
+- **Speed:** duplicate checks use an index instead of scanning every finding, so very large result sets stay linear (8,000 findings: 4.3 s → 1.0 s).
+- **Custom rules:** `custom_rules.json` patterns that can backtrack catastrophically (ReDoS) or exceed 1,000 characters are not loaded; a `custom-rule-rejected` INFO finding explains why. Previously such a rule could hang the scan.
+- **Flutter/Dart:** a failed Pub CVE lookup now reports `dependency-scan-skipped` instead of silently reporting no vulnerabilities.
+- **Supabase RLS:** `users` and `public.users` are treated as the same table; other schemas (for example `auth.users`) stay distinct.
+
+### Dashboard and scheduled scans
+- **LOW severity:** the dashboard shows LOW findings with their own badge and filter, and scores them below MEDIUM.
+- **One security score:** the CLI HTML report, the dashboard server and the dashboard page now use the same formula (per-rule cap). HTML report scores can differ from earlier versions (5 HIGH findings of one rule: 50 before, 70 now).
+- **Quarantine:** findings for `uv.lock`, `poetry.lock`, `Cargo.lock` and `go.sum` can no longer be quarantined, and the page's protected-file list now matches the server's.
+- **Guardrails playground:** a request body over 64 KB returns HTTP 413 instead of being checked as empty text and reported as clean.
+- **pip installs:** `daily_scan.py` uses the same data folder as the dashboard (`AISEC_HOME`, default `~/.murusgate`), and the dashboard finds `dashboard.html` after `pip install --user`.
+- **Telegram:** long daily-scan alerts are cut at a line boundary under Telegram's 4096-character limit, with a note saying how much was left out.
+
 ## v1.2.3 (2026-12-02) — External Review Fixes
 
 Fixes for issues confirmed from an external code review of v1.2.2. Each fix has a regression test (`V123-*` in `aisec_selftest_sniper.py`).
