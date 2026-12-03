@@ -1776,7 +1776,7 @@ def _assert_safe_project_scope(root_path: Path) -> None:
         )
 
 
-def scan_target(target=".", staged_only: bool = False, diff_base: str | None = None, offline: bool = False) -> list[dict]:
+def scan_target(target=".", staged_only: bool = False, diff_base: str | None = None, offline: bool = False, on_progress=None) -> list[dict]:
     """Internal helper."""
     root_path = Path(target).resolve()
     _assert_safe_project_scope(root_path)
@@ -1787,6 +1787,15 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
     ignore_entries = _load_ignore_rules(root_path)
     rejected_custom_rules: list[tuple[str, str]] = []
     custom_rules = _load_custom_rules(root_path, rejected_custom_rules)
+    _files_scanned = [0]
+
+    def _emit_progress(stage: str, detail: str = "", files_count: int | None = None):
+        if on_progress is None:
+            return
+        try:
+            on_progress(stage, detail, _files_scanned[0] if files_count is None else files_count)
+        except Exception:
+            pass
 
     # Internal check
     is_git_repo = False
@@ -2907,6 +2916,9 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
                 rel_loc = str(p.relative_to(root_path))
             except ValueError:
                 rel_loc = str(p)
+
+        _files_scanned[0] += 1
+        _emit_progress("Scanning files", rel_loc.replace("\\", "/"), _files_scanned[0])
 
         ext = p.suffix.lower()
         is_firebase_client = _is_firebase_client_context(p, text)
@@ -4836,13 +4848,21 @@ def scan_target(target=".", staged_only: bool = False, diff_base: str | None = N
         _scan_selected_git_files(diff_files, from_index=False)
     else:
         if not offline:
+            _emit_progress("Dependencies", "Auditing Python requirements.txt (OSV.dev)")
             scan_dependencies()
+            _emit_progress("Dependencies", "Auditing Node.js package-lock.json (npm audit)")
             scan_npm_dependencies()
+            _emit_progress("Dependencies", "Auditing Flutter pubspec.lock (OSV.dev)")
             scan_flutter_dependencies()
+            _emit_progress("Dependencies", "Auditing uv.lock, poetry.lock, Cargo.lock & go.sum")
             scan_extra_lockfiles()
+        _emit_progress("Source & Config", "Scanning project files (secrets, AST, IaC, supply chain)")
         scan_tree()
+        _emit_progress("Environment", "Verifying .env and .gitignore safety")
         check_env_git_safety()
+        _emit_progress("Deploy Hygiene", "Checking public/deploy folders for sensitive files")
         check_deploy_exposure()
+        _emit_progress("Git History", "Scanning recent Git commits for leaked secrets")
         check_git_history_leaks()
     if suppressed["count"]:
         findings.append({

@@ -441,6 +441,66 @@ def send_telegram_summary(scan_data: dict):
     return True
 
 
+scan_progress_lock = threading.Lock()
+scan_progress_state = {
+    "running": False,
+    "project": "",
+    "stage": "Idle",
+    "detail": "",
+    "files_scanned": 0,
+    "started_at": 0.0,
+    "elapsed_ms": 0,
+    "events": [],
+}
+
+
+def _reset_scan_progress(project_name: str):
+    with scan_progress_lock:
+        scan_progress_state.update({
+            "running": True,
+            "project": project_name,
+            "stage": "Starting",
+            "detail": f"Initializing read-only audit on '{project_name}'",
+            "files_scanned": 0,
+            "started_at": time.monotonic(),
+            "elapsed_ms": 0,
+            "events": [{
+                "ts": time.strftime("%H:%M:%S"),
+                "stage": "Starting",
+                "detail": f"Initializing read-only audit on '{project_name}'",
+            }],
+        })
+
+
+def _record_scan_progress(stage: str, detail: str = "", files_scanned: int | None = None):
+    with scan_progress_lock:
+        now_m = time.monotonic()
+        started = scan_progress_state.get("started_at") or now_m
+        scan_progress_state["stage"] = str(stage)
+        scan_progress_state["detail"] = str(detail)
+        if files_scanned is not None:
+            scan_progress_state["files_scanned"] = int(files_scanned)
+        scan_progress_state["elapsed_ms"] = int((now_m - started) * 1000)
+        events = scan_progress_state["events"]
+        events.append({
+            "ts": time.strftime("%H:%M:%S"),
+            "stage": str(stage),
+            "detail": str(detail),
+        })
+        if len(events) > 120:
+            del events[: len(events) - 120]
+
+
+def _get_scan_progress_snapshot() -> dict:
+    with scan_progress_lock:
+        snap = dict(scan_progress_state)
+        if snap["running"] and snap.get("started_at"):
+            snap["elapsed_ms"] = int((time.monotonic() - snap["started_at"]) * 1000)
+        snap.pop("started_at", None)
+        snap["events"] = list(scan_progress_state["events"])
+        return snap
+
+
 def run_full_scan(project_index=0):
     global latest_scan_result
     if not scan_lock.acquire(blocking=False):
@@ -448,14 +508,16 @@ def run_full_scan(project_index=0):
     try:
         idx, proj = resolve_project(project_index)
         target_dir = Path(proj["path"])
+        _reset_scan_progress(proj["name"])
         print(f"[scan] starting on '{proj['name']}' ({target_dir})...")
 
         if target_dir.exists():
             try:
-                findings = ai_sec_scan.scan_target(str(target_dir))
+                findings = ai_sec_scan.scan_target(str(target_dir), on_progress=_record_scan_progress)
                 _write_json_atomic(REPORT_FILE, findings)
             except Exception as e:
                 print("[scan error]", e)
+                _record_scan_progress("Error", f"Scanner error: {type(e).__name__}")
                 findings = [{
                     "severity": "HIGH",
                     "rule": "scan-error",
@@ -464,6 +526,7 @@ def run_full_scan(project_index=0):
                     "advice": "Fix the error above and re-run the scan. Results are incomplete.",
                 }]
         else:
+            _record_scan_progress("Error", f"Project directory not found: {target_dir}")
             findings = [
                 {
                     "severity": "HIGH",
@@ -474,6 +537,7 @@ def run_full_scan(project_index=0):
                 }
             ]
 
+        _record_scan_progress("Guardrails", "Running AI Guardrails input & output self-test suite")
         try:
             gr = guardrails.run_self_tests()
         except Exception as e:
@@ -489,9 +553,17 @@ def run_full_scan(project_index=0):
             "timestamp": ts,
             "history": hist,
         }
+        with scan_progress_lock:
+            n_files = scan_progress_state.get("files_scanned", 0)
+            elapsed_s = (time.monotonic() - (scan_progress_state.get("started_at") or time.monotonic()))
+        _record_scan_progress("Complete", f"Scanned {n_files} file(s) in {elapsed_s:.2f}s — {len(findings)} finding(s)")
         print(f"[scan] done at {ts} ({len(findings)} findings)")
         return latest_scan_result
     finally:
+        with scan_progress_lock:
+            scan_progress_state["running"] = False
+            if scan_progress_state.get("started_at"):
+                scan_progress_state["elapsed_ms"] = int((time.monotonic() - scan_progress_state["started_at"]) * 1000)
         scan_lock.release()
 
 
@@ -697,6 +769,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         if p == "/api/status":
             return self._json(latest_scan_result)
+
+        if p == "/api/scan-progress":
+            return self._json(_get_scan_progress_snapshot())
 
         if p == "/":
             global _launch_nonce_used
