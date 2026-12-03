@@ -2,6 +2,16 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## Unreleased
+
+### Dashboard
+- **New layout:** findings come first in a tabbed workspace, with one main scan button, export menus, a Low card, and an optional light theme.
+- **Live scan activity:** the dashboard shows what is being scanned (`GET /api/scan-progress`, same access checks as the other endpoints).
+- **Honest status:** a project that was never scanned, or whose scan failed, no longer shows a score, "All Clear", or passed modules. The Markdown report and Telegram message follow the same rule.
+- **Long scans:** the page no longer gives up after 90 seconds, and it picks up a running scan after a reload.
+- **Readability:** fixed low-contrast text in the light theme and in Print / Save PDF.
+- **Oversized requests:** the server reads the rejected body before answering 413, so clients see the error instead of a dropped connection.
+
 ## v1.2.4 (2026-12-03) — Second External Review Fixes
 
 Fixes for issues confirmed from a second external code review. Each fix has a regression test (`V124-*` in `aisec_selftest_sniper.py`). Scanner detection rules are unchanged except where noted.

@@ -72,7 +72,14 @@ html[data-theme="light"] .brand h1 .pro-tag { color: #1d4ed8; }
 html[data-theme="light"] .filter-btn.active { color: #1d4ed8; }
 html[data-theme="light"] .support-link { background: #f8fafc; color: #0f172a; border-color: #cbd5e1; }
 html[data-theme="light"] .support-tag { color: #92400e; background: rgba(245, 158, 11, 0.18); }
-html[data-theme="light"] .toast { background: #0f172a; color: #f8fafc; }
+html[data-theme="light"] .toast:not(.error):not(.success) { background: #0f172a; color: #f8fafc; }
+html[data-theme="light"] .btn-amber, html[data-theme="light"] .status-pill.warn { color: #92400e; }
+html[data-theme="light"] .btn-green, html[data-theme="light"] .pill-green, html[data-theme="light"] .st-pass,
+html[data-theme="light"] .status-pill:not(.warn):not(.danger):not(.idle), html[data-theme="light"] .playground-result.ok { color: #047857; }
+html[data-theme="light"] .btn-danger-outline, html[data-theme="light"] .pill-red, html[data-theme="light"] .st-fail,
+html[data-theme="light"] .status-pill.danger, html[data-theme="light"] .playground-result.blocked { color: #b91c1c; }
+html[data-theme="light"] .pill-blue { color: #1d4ed8; }
+html[data-theme="light"] .trend-chip strong { color: var(--text) !important; }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -170,6 +177,7 @@ body {
 }
 
 .status-pill.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
+.status-pill.idle { background: rgba(148, 163, 184, 0.14); color: var(--muted); border-color: rgba(148, 163, 184, 0.35); }
 .status-pill.danger { background: var(--red-soft); color: var(--red); border-color: rgba(239, 68, 68, 0.35); }
 .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex-shrink: 0; animation: pulse 2s infinite; }
 
@@ -455,6 +463,7 @@ html[data-theme="light"] .live-log-stage { color: #1d4ed8; }
 }
 
 .kpi-card.kpi-clickable { cursor: pointer; }
+.kpi-card.kpi-clickable:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .kpi-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
 .kpi-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px; }
 .kpi-crit::before { background: var(--red); }
@@ -742,8 +751,11 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
 @media print {
   body { background: #fff !important; color: #0f172a !important; }
   .topbar { position: static; background: #fff !important; border-bottom: 2px solid #1e3a8a !important; }
-  .brand h1, .section-title, .kpi-value, .mod-name, td, th { color: #0f172a !important; }
-  .brand-sub, .kpi-label, .kpi-sub, .mod-desc, .advice-text { color: #475569 !important; }
+  .brand h1, .section-title, .kpi-value, .mod-name, td, th, .gr-name, .rule-code, .meta-item strong, .sev-badge,
+  .pill, .status-pill, .section-badge, .mod-status, .mod-dot, .trend-chip, .trend-chip strong, .project-select { color: #0f172a !important; }
+  .brand-sub, .kpi-label, .kpi-sub, .mod-desc, .advice-text, .gr-type, .meta-item, .project-label, .project-path,
+  .empty-state { color: #475569 !important; }
+  .project-select, .section-badge, .trend-chip, .trend-svg { background: #fff !important; }
   .preview-banner, .project-bar .actions-group, .action-bar .actions-group, .table-controls,
   .tabs-bar, .live-scan-box, .playground-box, .modal-backdrop, .toast,
   .q-trigger-btn, .q-restore-btn, .q-delete-btn, #themeToggleBtn, #supportBtn, #shutdownBtn { display: none !important; }
@@ -768,7 +780,10 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
   .kpi-grid { grid-template-columns: 1fr; }
   .modules-grid { grid-template-columns: 1fr; }
   .search-input, .project-select { width: 100%; min-width: 0; }
-  .menu-panel { left: 0; right: auto; }
+  .topbar-right { flex-shrink: 1; }
+  .action-bar .actions-group { position: relative; }
+  .menu-wrap { position: static; }
+  .menu-panel { left: 0; right: 0; }
 }
 
 .btn-coffee {
@@ -938,7 +953,7 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
     <div class="live-progress-track" aria-hidden="true">
       <div class="live-progress-bar"></div>
     </div>
-    <div class="live-log-feed mono" id="liveLogFeed" role="log" aria-live="polite"></div>
+    <div class="live-log-feed mono" id="liveLogFeed" role="log" aria-live="off"></div>
   </section>
 
   <section class="kpi-grid" aria-label="Security Metrics">
@@ -977,13 +992,13 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
 
     <div class="kpi-card kpi-low kpi-clickable" data-kpi-sev="LOW" title="Filter Low findings">
       <div class="kpi-head">
-        <span class="kpi-label">Low / Info</span>
+        <span class="kpi-label">Low</span>
         <div class="kpi-ico ico-teal" aria-hidden="true">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
         </div>
       </div>
       <div class="kpi-value" id="cLow">-</div>
-      <div class="kpi-sub" id="cLowSub">Low &amp; Informational notes</div>
+      <div class="kpi-sub" id="cLowSub">Minor Hardening Notes</div>
     </div>
 
     <div class="kpi-card kpi-score">
@@ -1215,7 +1230,7 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
   <div class="modal-card" style="max-width:480px;">
     <h3 class="modal-title" id="telegramModalTitle">Telegram Alert Setup (Optional)</h3>
     <p class="modal-sub">Receive scan summaries on your own Telegram bot. Saved locally in <code>.telegram_config.json</code> (gitignored; never touches <code>.env</code>).</p>
-    <ol style="font-size:0.84rem;color:#cbd5e1;padding-left:18px;margin-bottom:14px;line-height:1.55;">
+    <ol style="font-size:0.84rem;color:var(--text-soft);padding-left:18px;margin-bottom:14px;line-height:1.55;">
       <li>Open <strong>@BotFather</strong> in Telegram, send <code>/newbot</code>, and copy your <strong>Bot Token</strong>.</li>
       <li>Open <strong>@userinfobot</strong> in Telegram to get your numeric <strong>Chat ID</strong> (then send <code>/start</code> to your new bot).</li>
       <li>Paste both values below and click <strong>Save &amp; Send Test</strong>.</li>
@@ -1433,6 +1448,14 @@ function matchModule(finding, mod) {
   return false;
 }
 
+// 'none' = never scanned, 'incomplete' = the scan failed, 'ok' = results can be trusted.
+// Only 'ok' may be shown as passed, clean, or with a score.
+function scanState(data) {
+  if (!data || !data.timestamp) return 'none';
+  const list = Array.isArray(data.findings) ? data.findings : [];
+  return list.some(f => f.rule === 'scan-error' || f.rule === 'project-path-missing') ? 'incomplete' : 'ok';
+}
+
 function sortFindingsBySeverity(list) {
   return [...list].sort((a, b) => {
     const sa = SEV_ORDER[a.severity] ?? 9;
@@ -1501,7 +1524,8 @@ function mdEscape(val) {
   const findings = Array.isArray(currentData.findings) ? currentData.findings : [];
   const guardrails = (currentData.guardrails && typeof currentData.guardrails === 'object') ? currentData.guardrails : {};
   const proj = currentData.project || projectsList[selectedProjectIndex] || { name: 'Unknown Project', path: '.' };
-  const ts = currentData.timestamp || new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const state = scanState(currentData);
+  const ts = currentData.timestamp || 'Not scanned yet';
 
   const crit = findings.filter(x => x.severity === 'CRITICAL').length;
   const high = findings.filter(x => x.severity === 'HIGH').length;
@@ -1515,7 +1539,11 @@ function mdEscape(val) {
   }));
   const grFailedCount = grEntries.filter(x => !x.testSuccess).length;
 
-  const overallStatus = (crit > 0 || grFailedCount > 0)
+  const overallStatus = state === 'none'
+    ? 'NOT SCANNED — Run a full security audit first'
+    : state === 'incomplete'
+    ? 'INCOMPLETE — The scan did not finish; fix the reported error and scan again'
+    : (crit > 0 || grFailedCount > 0)
     ? 'CRITICAL — Critical vulnerabilities detected; remediate before deployment'
     : (high > 0)
       ? 'WARNING — High-risk issues detected; review and remediate'
@@ -1531,7 +1559,7 @@ function mdEscape(val) {
   lines.push(`- **Directory:** \`${mdEscape(proj.path)}\``);
   lines.push(`- **Audit Timestamp:** ${ts}`);
   lines.push(`- **Auditor:** MurusGate (High-Precision Sniper Engine, Read-Only)`);
-  lines.push(`- **Security Score (Security Score):** ${score}%`);
+  lines.push(`- **Security Score (Security Score):** ${state === 'ok' ? score + '%' : 'Not available'}`);
   lines.push(`- **Overall Status:** ${overallStatus}`);
     lines.push(`- **Summary:** ${findings.length} finding(s) (CRITICAL: ${crit} | HIGH: ${high} | MEDIUM: ${med}) | Guardrails Failed: ${grFailedCount}`);
   lines.push('');
@@ -1576,7 +1604,9 @@ function mdEscape(val) {
       );
 
       const riskOnly = hits.filter(x => x.severity !== 'INFO');
-      if (hits.length === 0) {
+      if (state !== 'ok' && riskOnly.length === 0) {
+        lines.push('- **Status:** NOT CHECKED');
+      } else if (hits.length === 0) {
         lines.push('- **Status:** PASS — No security risks found in this domain');
       } else if (riskOnly.length === 0) {
         const infoCounts = {};
@@ -1615,7 +1645,7 @@ function mdEscape(val) {
 
   lines.push('---');
   lines.push('');
-  if (crit === 0 && high === 0 && med === 0 && grFailedCount === 0) {
+  if (state === 'ok' && crit === 0 && high === 0 && med === 0 && grFailedCount === 0) {
     lines.push('## Audit Sign-Off');
     lines.push('');
       lines.push('**PASSED 100% (0 CRITICAL / 0 HIGH / 0 MEDIUM)** — No actionable security vulnerabilities detected; project is ready for deployment.');
@@ -1636,6 +1666,9 @@ function render(d) {
   const findings = Array.isArray(currentData.findings) ? currentData.findings : [];
   const guardrails = (currentData.guardrails && typeof currentData.guardrails === 'object') ? currentData.guardrails : {};
 
+  const state = scanState(currentData);
+  const shown = n => (state === 'none' ? '-' : String(n));
+
   if (currentData.timestamp) {
     document.getElementById('lastTime').textContent = currentData.timestamp;
   }
@@ -1646,16 +1679,16 @@ function render(d) {
   const low = findings.filter(x => x.severity === 'LOW').length;
   const infoCnt = findings.filter(x => x.severity === 'INFO').length;
 
-  document.getElementById('totalFindings').textContent = String(findings.length);
-  document.getElementById('cCrit').textContent = String(crit);
-  document.getElementById('cHigh').textContent = String(high);
-  document.getElementById('cMed').textContent = String(med);
+  document.getElementById('totalFindings').textContent = shown(findings.length);
+  document.getElementById('cCrit').textContent = shown(crit);
+  document.getElementById('cHigh').textContent = shown(high);
+  document.getElementById('cMed').textContent = shown(med);
   const cLowEl = document.getElementById('cLow');
-  if (cLowEl) cLowEl.textContent = String(low);
+  if (cLowEl) cLowEl.textContent = shown(low);
   const cLowSub = document.getElementById('cLowSub');
-  if (cLowSub) cLowSub.textContent = infoCnt > 0 ? `${low} low · ${infoCnt} info note(s)` : 'Low & Informational notes';
+  if (cLowSub) cLowSub.textContent = infoCnt > 0 ? `Plus ${infoCnt} info note(s)` : 'Minor Hardening Notes';
   const tabF = document.getElementById('tabFindingsCount');
-  if (tabF) tabF.textContent = String(findings.length);
+  if (tabF) tabF.textContent = shown(findings.length);
 
   const score = calculateSecurityScore(findings);
   const scoreEl = document.getElementById('score');
@@ -1668,12 +1701,22 @@ function render(d) {
   scoreEl.style.color = scoreColor;
   ring.style.stroke = scoreColor;
   ring.style.strokeDashoffset = String(circumference * (1 - score / 100));
-  scoreLbl.textContent = score > 80 ? 'Strong Security Posture' : (score > 50 ? 'Needs Attention' : 'High Risk');
+  if (state !== 'ok') {
+    scoreEl.textContent = '-';
+    scoreEl.style.color = '';
+    ring.style.strokeDashoffset = String(circumference);
+  }
+  scoreLbl.textContent = state === 'none' ? 'Awaiting scan' : state === 'incomplete' ? 'Scan Incomplete' : score > 80 ? 'Strong Security Posture' : (score > 50 ? 'Needs Attention' : 'High Risk');
 
   const gPill = document.getElementById('globalStatus');
   const gText = document.getElementById('globalStatusText');
   gPill.className = 'status-pill' + (crit > 0 ? ' danger' : high > 0 ? ' warn' : '');
   gText.textContent = crit > 0 ? `Critical Risks (${crit})` : high > 0 ? `High Risks (${high})` : 'All Clear';
+
+  if (state !== 'ok') {
+    gPill.className = 'status-pill ' + (state === 'none' ? 'idle' : 'warn');
+    gText.textContent = state === 'none' ? 'Not Scanned Yet' : 'Scan Incomplete';
+  }
 
   const grEntries = Object.entries(guardrails).map(([k, v]) => ({
     name: k,
@@ -1704,6 +1747,8 @@ function render(d) {
       const infoHits = allHits.filter(x => x.severity === 'INFO');
       if (riskHits.length > 0) {
         dotCls = 'd-fail'; ico = '✕'; txt = `${riskHits.length} issue(s) found` + (infoHits.length ? ` (+${infoHits.length} INFO)` : ''); stCls = 'st-fail';
+      } else if (state !== 'ok') {
+        dotCls = 'd-wait'; ico = '…'; txt = 'Pending'; stCls = 'st-wait';
       } else {
         passedMods++;
         if (infoHits.length > 0) txt = `Passed (${infoHits.length} INFO note(s))`;
@@ -1768,6 +1813,11 @@ function renderTable() {
 
   document.getElementById('tableSummary').textContent = `${filtered.length} findings`;
   const tb = document.getElementById('rows');
+
+  if (findings.length === 0 && scanState(currentData) === 'none') {
+    tb.innerHTML = '<tr><td colspan="6" class="empty-state">Not scanned yet — click <strong>Run Full Security Audit</strong> to start.</td></tr>';
+    return;
+  }
 
   if (findings.length === 0) {
     tb.innerHTML = `
@@ -2048,6 +2098,22 @@ async function executeDeleteQuarantined(qid) {
 }
 
 let progressPollTimer = null;
+let progressSeq = 0;
+let progressShownSeq = 0;
+let liveLogUserChoice = null; // null = open while scanning, close when done; true/false = what the user picked
+let scanInFlight = false;
+const SCAN_BTN_HTML = document.getElementById('scanBtn').innerHTML;
+
+function setScanUi(busy) {
+  scanInFlight = busy;
+  const btn = document.getElementById('scanBtn');
+  btn.disabled = busy;
+  btn.innerHTML = busy ? '<div class="spin"></div><span>Scanning...</span>' : SCAN_BTN_HTML;
+  document.getElementById('projectSelect').disabled = busy;
+  document.getElementById('addProjectBtn').disabled = busy;
+  document.getElementById('removeProjectBtn').disabled = busy || selectedProjectIndex === 0;
+  if (liveLogUserChoice === null) setLiveLogOpen(busy);
+}
 
 function setLiveLogOpen(isOpen) {
   const feed = document.getElementById('liveLogFeed');
@@ -2075,18 +2141,21 @@ function renderScanProgress(snap) {
     box.classList.add('is-done');
   }
 
+  if (snap.stage === 'Idle') return; // keep the "Ready" hint until the first scan
+
   const stageLabel = snap.stage || 'Ready';
   const detailLabel = snap.detail ? ` — ${snap.detail}` : '';
   stageEl.textContent = `[${stageLabel}]${detailLabel}`;
 
   const filesCnt = Number(snap.files_scanned || 0);
   const elapsedSec = (Number(snap.elapsed_ms || 0) / 1000).toFixed(2);
-  metaEl.textContent = snap.running || snap.stage === 'Complete'
+  metaEl.textContent = snap.running || snap.stage === 'Complete' || snap.stage === 'Error'
     ? `${filesCnt} file(s) · ${elapsedSec}s`
     : `${filesCnt} file(s)`;
 
   const events = Array.isArray(snap.events) ? snap.events : [];
   if (events.length) {
+    const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 24;
     feed.innerHTML = events.map(ev => `
       <div class="live-log-line">
         <span class="live-log-ts">${escapeHtml(ev.ts || '')}</span>
@@ -2094,21 +2163,51 @@ function renderScanProgress(snap) {
         <span class="live-log-detail">${escapeHtml(ev.detail || '')}</span>
       </div>
     `).join('');
-    feed.scrollTop = feed.scrollHeight;
+    if (atBottom) feed.scrollTop = feed.scrollHeight;
   }
 }
 
 async function fetchScanProgressOnce() {
-  if (!IS_LOCAL_SERVER) return;
+  if (!IS_LOCAL_SERVER) return null;
+  const seq = ++progressSeq;
   try {
     const r = await apiFetch('/api/scan-progress', { cache: 'no-store' });
-    if (r.ok) renderScanProgress(await r.json());
-  } catch (_) {}
+    if (!r.ok) return null;
+    const snap = await r.json();
+    if (seq > progressShownSeq) { // a slow older reply must not replace a newer state
+      progressShownSeq = seq;
+      renderScanProgress(snap);
+    }
+    return snap;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Show a result and keep the project selector on the project it belongs to.
+function showScanResult(data) {
+  const idx = Number(data?.project?.index);
+  if (Number.isInteger(idx) && idx >= 0 && idx < projectsList.length) selectedProjectIndex = idx;
+  renderProjectsDropdown();
+  render(data);
+}
+
+// Wait for a scan this page did not get the reply for (started elsewhere, page reloaded, connection dropped).
+async function followRunningScan() {
+  let snap = await fetchScanProgressOnce();
+  while (snap && snap.running) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    snap = await fetchScanProgressOnce();
+  }
+  if (!snap) return false;
+  const r = await apiFetch('/api/status', { cache: 'no-store' });
+  if (!r.ok) return false;
+  showScanResult(await r.json());
+  return true;
 }
 
 function startProgressPolling() {
   stopProgressPolling();
-  setLiveLogOpen(true);
   fetchScanProgressOnce();
   progressPollTimer = setInterval(fetchScanProgressOnce, 250);
 }
@@ -2121,10 +2220,11 @@ function stopProgressPolling() {
 }
 
 async function runScan() {
-  const btn = document.getElementById('scanBtn');
-  const origHtml = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = '<div class="spin"></div><span>Scanning...</span>';
+  if (scanInFlight) {
+    showToast('A scan is already running; please wait.', 'error');
+    return;
+  }
+  setScanUi(true);
 
   if (!IS_LOCAL_SERVER) {
     const projName = projectsList[selectedProjectIndex]?.name || 'Preview Project';
@@ -2134,7 +2234,6 @@ async function runScan() {
       { stage: 'Scanning files', detail: 'src/config.py · src/app.ts · database.rules.json', files: 18, ms: 240 },
       { stage: 'Guardrails', detail: 'Running AI Guardrails input & output self-test suite', files: 18, ms: 380 }
     ];
-    setLiveLogOpen(true);
     steps.forEach((st, idx) => {
       setTimeout(() => {
         previewEvents.push({ ts: new Date().toTimeString().slice(0, 8), stage: st.stage, detail: st.detail });
@@ -2151,32 +2250,37 @@ async function runScan() {
         guardrails: PREVIEW_GUARDRAILS,
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19)
       });
-      btn.disabled = false;
-      btn.innerHTML = origHtml;
+      setScanUi(false);
       showToast(`Simulated scan complete for "${projName}" (Preview Mode)`, 'success');
     }, 520);
     return;
   }
 
   startProgressPolling();
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 90000);
   try {
-    const r = await apiFetch(`/api/scan?project=${encodeURIComponent(selectedProjectIndex)}`, { cache: 'no-store', signal: ctrl.signal });
-    if (r.status === 409) { showToast('A scan is already running; please wait.', 'error'); return; }
+    const r = await apiFetch(`/api/scan?project=${encodeURIComponent(selectedProjectIndex)}`, { cache: 'no-store' });
+    if (r.status === 409) {
+      showToast('A scan is already running; its result will appear when it finishes.');
+      await followRunningScan();
+      return;
+    }
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
-    render(data);
-    showToast(`Scan completed for "${projectsList[selectedProjectIndex]?.name || 'Project'}"`, 'success');
+    showScanResult(data);
+    if (scanState(data) === 'incomplete') {
+      showToast('The scan did not complete. See the finding for details.', 'error');
+    } else {
+      showToast(`Scan completed for "${projectsList[selectedProjectIndex]?.name || 'Project'}"`, 'success');
+    }
   } catch (e) {
-    const msg = e.name === 'AbortError' ? 'Scan timed out; please retry.' : e.message;
-    showToast('Scan failed: ' + msg, 'error');
+    // A long scan can outlive the browser request; the server keeps going, so wait for its result.
+    const snap = await fetchScanProgressOnce();
+    const recovered = snap && snap.running ? await followRunningScan().catch(() => false) : false;
+    if (!recovered) showToast('Scan failed: ' + e.message, 'error');
   } finally {
-    clearTimeout(timer);
     stopProgressPolling();
     await fetchScanProgressOnce();
-    btn.disabled = false;
-    btn.innerHTML = origHtml;
+    setScanUi(false);
   }
 }
 
@@ -2566,6 +2670,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   // Clicking a severity KPI card jumps straight to Security Findings filtered by that severity
   document.querySelectorAll('.kpi-card[data-kpi-sev]').forEach(card => {
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); card.click(); }
+    });
     card.addEventListener('click', () => {
       const sev = card.dataset.kpiSev || 'ALL';
       switchTab('findings');
@@ -2608,7 +2717,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   if (liveToggle) {
     liveToggle.addEventListener('click', () => {
       const feed = document.getElementById('liveLogFeed');
-      setLiveLogOpen(!(feed && feed.classList.contains('open')));
+      liveLogUserChoice = !(feed && feed.classList.contains('open'));
+      setLiveLogOpen(liveLogUserChoice);
     });
   }
 
@@ -2645,7 +2755,11 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (statusRes && (statusRes.timestamp || statusRes.findings)) {
       render(statusRes);
     }
-    fetchScanProgressOnce();
+    const snap = await fetchScanProgressOnce();
+    if (snap && snap.running) { // page opened or reloaded while a scan is running
+      setScanUi(true);
+      try { await followRunningScan(); } finally { setScanUi(false); }
+    }
   } catch (err) {
     showToast('Unable to connect to local server.', 'error');
   }

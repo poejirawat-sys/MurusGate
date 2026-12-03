@@ -38,6 +38,7 @@ import guardrails
 BASE = ai_sec_scan.user_data_dir(BASE)
 
 MAX_JSON_BODY = 65536
+MAX_DISCARD_BODY = 8 * 1024 * 1024  # most bytes read and dropped before answering 413
 
 
 class RequestBodyTooLarge(ValueError):
@@ -415,6 +416,7 @@ def send_telegram_summary(scan_data: dict):
 
     proj = scan_data.get("project", {})
     findings = scan_data.get("findings", [])
+    scanned = bool(scan_data.get("timestamp"))
     crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
     high = sum(1 for f in findings if f.get("severity") == "HIGH")
     med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
@@ -430,6 +432,8 @@ def send_telegram_summary(scan_data: dict):
     ]
     for item in findings[:5]:
         lines.append(f"• [{item.get('severity')}] {item.get('rule')} @ {item.get('location')}")
+    if not scanned:  # e.g. the setup test message: never report 100% for a project that was not scanned
+        lines = ["MurusGate: Telegram alerts are connected.", "No scan has been run yet."]
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = json.dumps({"chat_id": chat_id, "text": "\n".join(lines)}).encode("utf-8")
@@ -505,10 +509,13 @@ def run_full_scan(project_index=0):
     global latest_scan_result
     if not scan_lock.acquire(blocking=False):
         raise ScanBusy("A scan is already in progress; please wait.")
+    progress_open = False  # True until the live progress box has been given a final Complete/Error state
+    failure = ""
     try:
         idx, proj = resolve_project(project_index)
         target_dir = Path(proj["path"])
         _reset_scan_progress(proj["name"])
+        progress_open = True
         print(f"[scan] starting on '{proj['name']}' ({target_dir})...")
 
         if target_dir.exists():
@@ -517,7 +524,8 @@ def run_full_scan(project_index=0):
                 _write_json_atomic(REPORT_FILE, findings)
             except Exception as e:
                 print("[scan error]", e)
-                _record_scan_progress("Error", f"Scanner error: {type(e).__name__}")
+                failure = f"Scanner error: {type(e).__name__}"
+                _record_scan_progress("Error", failure)
                 findings = [{
                     "severity": "HIGH",
                     "rule": "scan-error",
@@ -526,7 +534,8 @@ def run_full_scan(project_index=0):
                     "advice": "Fix the error above and re-run the scan. Results are incomplete.",
                 }]
         else:
-            _record_scan_progress("Error", f"Project directory not found: {target_dir}")
+            failure = f"Project directory not found: {target_dir}"
+            _record_scan_progress("Error", failure)
             findings = [
                 {
                     "severity": "HIGH",
@@ -556,10 +565,17 @@ def run_full_scan(project_index=0):
         with scan_progress_lock:
             n_files = scan_progress_state.get("files_scanned", 0)
             elapsed_s = (time.monotonic() - (scan_progress_state.get("started_at") or time.monotonic()))
-        _record_scan_progress("Complete", f"Scanned {n_files} file(s) in {elapsed_s:.2f}s — {len(findings)} finding(s)")
+        if failure:
+            # The last event decides the box color, so a failed scan must not end on "Complete".
+            _record_scan_progress("Error", f"Scan did not complete. {failure}")
+        else:
+            _record_scan_progress("Complete", f"Scanned {n_files} file(s) in {elapsed_s:.2f}s — {len(findings)} finding(s)")
+        progress_open = False
         print(f"[scan] done at {ts} ({len(findings)} findings)")
         return latest_scan_result
     finally:
+        if progress_open:
+            _record_scan_progress("Error", "Scan stopped unexpectedly. Check the server console and retry.")
         with scan_progress_lock:
             scan_progress_state["running"] = False
             if scan_progress_state.get("started_at"):
@@ -630,6 +646,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length > MAX_JSON_BODY:
+            # Read and drop the body (bounded) first: closing a socket with unread data resets it, and the client
+            # would see a connection error instead of the 413 response.
+            left = min(length, MAX_DISCARD_BODY)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
             # Never treat an oversized body as empty: the guardrails playground would report "Clean" for text it never checked.
             raise RequestBodyTooLarge(f"Request body too large ({length} bytes; limit {MAX_JSON_BODY // 1024} KB).")
         if length <= 0:

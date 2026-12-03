@@ -1140,6 +1140,7 @@ def run_suite() -> int:
     run_v121_realworld_regressions(check)
     run_v123_review_regressions(check)
     run_v124_review_regressions(check)
+    run_dashboard_ui_regressions(check)
 
     print(f"\nSniper Suite Result: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
@@ -1307,6 +1308,77 @@ def run_v124_review_regressions(check) -> None:
         c.close()
         check("V124-DASH oversized guardrails test body returns 413, not ok:true",
               resp.status == 413 and b'"ok": true' not in data, f"{resp.status} {data[:100]!r}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def run_dashboard_ui_regressions(check) -> None:
+    """Dashboard live progress: the final state matches what really happened, and the endpoint needs the API token."""
+    import http.client
+    import threading
+    import unittest.mock
+
+    import dashboard_server as ds
+
+    def final_state(project_path, scan):
+        proj = {"name": "t", "path": str(project_path), "raw_path": str(project_path), "index": 0}
+        with unittest.mock.patch.object(ds, "resolve_project", lambda _i=0: (0, proj)),              unittest.mock.patch.object(ds, "append_history", lambda *a: []),              unittest.mock.patch.object(ds, "_write_json_atomic", lambda *a: None),              unittest.mock.patch.object(ds, "latest_scan_result", {}),              unittest.mock.patch.object(ds.ai_sec_scan, "scan_target", scan):
+            ds.run_full_scan(0)
+        return ds._get_scan_progress_snapshot()
+
+    def broken(*_a, **_k):
+        raise RuntimeError("boom")
+
+    def stopped(*_a, **_k):
+        raise KeyboardInterrupt
+
+    with tempfile.TemporaryDirectory() as td:
+        snap = final_state(td, lambda *_a, **_k: [])
+        check("UI-PROG finished scan ends on Complete", snap["stage"] == "Complete" and not snap["running"], str(snap["stage"]))
+        snap = final_state(td, broken)
+        check("UI-PROG failed scan ends on Error, not Complete", snap["stage"] == "Error" and not snap["running"], str(snap["stage"]))
+        snap = final_state(Path(td) / "missing", lambda *_a, **_k: [])
+        check("UI-PROG missing project folder ends on Error", snap["stage"] == "Error", str(snap["stage"]))
+        try:
+            final_state(td, stopped)
+        except KeyboardInterrupt:
+            pass
+        snap = ds._get_scan_progress_snapshot()
+        check("UI-PROG interrupted scan ends on Error and is not left running", snap["stage"] == "Error" and not snap["running"], str(snap["stage"]))
+
+    sent = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=0):
+        sent.append(json.loads(req.data)["text"])
+        return FakeResponse()
+
+    with unittest.mock.patch.object(ds, "_get_telegram_creds", lambda: ("t", "1")),          unittest.mock.patch.object(ds.urllib.request, "urlopen", fake_urlopen):
+        ds.send_telegram_summary({"project": {}, "findings": [], "timestamp": None})
+        ds.send_telegram_summary({"project": {}, "findings": [], "timestamp": "2026-01-01 00:00:00"})
+    check("UI-TG message before the first scan reports no score", "100%" not in sent[0] and "100%" in sent[1], str(sent))
+
+    server = ds.ThreadingHTTPServer(("127.0.0.1", 0), ds.DashboardHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        got = []
+        for headers in ({}, {"X-AISec-Token": ds.API_TOKEN}):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            c.request("GET", "/api/scan-progress", headers={"Host": f"127.0.0.1:{port}", **headers})
+            got.append(c.getresponse().status)
+            c.close()
+        check("UI-PROG /api/scan-progress needs the API token", got == [403, 200], str(got))
     finally:
         server.shutdown()
         server.server_close()
