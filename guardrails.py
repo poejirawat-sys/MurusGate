@@ -141,7 +141,18 @@ BLOCKED_OUTPUT_PATTERNS = [
 ]
 
 _THAI_ID_CANDIDATE_RE = re.compile(r"(?<!\d)[1-8](?:[- ]?\d){12}(?!\d)")
-_CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:4\d{3}|5[1-5]\d{2}|35\d{2})[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}(?!\d)")
+_CARD_CANDIDATE_RE = re.compile(
+    r"(?<!\d)("
+    r"(?:4\d{3}|5[1-5]\d{2}|35\d{2}|6011|65\d{2}|64[4-9]\d)[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}[- \u2010-\u2015.]?\d{4}"
+    r"|3[47]\d{2}[- \u2010-\u2015.]\d{6}[- \u2010-\u2015.]\d{5}"
+    r"|3[47]\d{13}"
+    r")(?!\d)"
+)
+_CARD_CONTEXT_RE = re.compile(
+    r"(?i)(?<![A-Za-z])(?:card|amex|american[\s_-]?express|discover|pan|cvv|cvc|cc[_-]?num|credit|debit"
+    r"|(?:payment|billing)(?![\s_-]?(?:id|ref|intent)))(?![A-Za-z])"
+)
+_CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")  # "cardNumber" -> "card Number" before looking for card context
 _IBAN_CANDIDATE_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b")
 _JWT_CANDIDATE_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b")
 _B64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])")
@@ -295,7 +306,25 @@ def _redact_normalized(safe: str) -> tuple[bool, str]:
         return _inner
 
     safe = _JWT_CANDIDATE_RE.sub(_redact_if(_is_supabase_service_role_jwt), safe)
-    safe = _CARD_CANDIDATE_RE.sub(_redact_if(_is_valid_luhn), safe)
+
+    def _card_match_is_sensitive(m):
+        raw_c = m.group(0)
+        if not _is_valid_luhn(raw_c):
+            return False
+        digits_c = re.sub(r"\D", "", raw_c)
+        is_new_brand = (
+            (len(digits_c) == 15 and digits_c.startswith(("34", "37")))
+            or (len(digits_c) == 16 and (digits_c.startswith("6011") or digits_c.startswith("65") or digits_c[:3] in {"644", "645", "646", "647", "648", "649"}))
+        )
+        # Bare ungrouped Amex/Discover numbers require card context so 15-digit order IDs/IMEIs are never redacted.
+        if is_new_brand and raw_c.isdigit():
+            line_start = safe.rfind("\n", 0, m.start()) + 1
+            line_end = safe.find("\n", m.end())
+            line = safe[line_start: line_end if line_end != -1 else len(safe)]
+            return bool(_CARD_CONTEXT_RE.search(_CAMEL_RE.sub(" ", line)))
+        return True
+
+    safe = _CARD_CANDIDATE_RE.sub(_redact_if(_card_match_is_sensitive, pass_match=True), safe)
     safe = _IBAN_CANDIDATE_RE.sub(_redact_if(_is_valid_iban), safe)
 
     def _thai_id_not_timestamp(m):
@@ -312,12 +341,166 @@ def _redact_normalized(safe: str) -> tuple[bool, str]:
 
 _TOOL_URL_RE = re.compile(r"(?i)\b(?:https?|file|gopher|ftp|dict|ldap|tftp)://[^\s'\"<>]+")
 _BLOCKED_URL_SCHEMES = ("file", "gopher", "dict", "ldap", "tftp")
+_AI_TOOL_CRED_PATH_RE = re.compile(
+    r"(?i)(?:^|[/\\~])\.claude\.json\b"
+    r"|(?:^|[/\\~])\.claude[/\\]\.credentials\.json\b"
+    r"|(?:^|[/\\~])\.claude[/\\]projects[/\\]"
+    r"|(?:^|[/\\~])\.codex[/\\](?:auth\.json|config\.toml)\b"
+    r"|(?:^|[/\\~])\.gemini[/\\]oauth_creds\.json\b"
+    r"|AppData[/\\]Roaming[/\\](?:Claude|Cursor|ChatGPT)[/\\]"
+    r"|Library/Application Support/(?:Claude|Cursor|ChatGPT)/"
+    r"|(?:^|[/\\~])\.config[/\\](?:Claude|Cursor|ChatGPT)[/\\]"
+)
 _TOOL_SENSITIVE_PATH_RE = re.compile(
     r"(?i)(?:^|[/\\])(?:\.\.[/\\]){1,}|(?:^|[/\\])\.env(?:\.|$)|/etc/(?:passwd|shadow|sudoers)|(?:^|[/\\~])\.ssh[/\\]"
     r"|(?:^|[/\\~])\.aws[/\\]|/proc/(?:self|\d+)/(?:environ|cmdline|mem|maps)\b|(?:^|/)(?:var/)?run/secrets/"
     r"|(?:^|[/\\~])\.config[/\\]gcloud[/\\]|(?:^|[/\\~])\.kube[/\\]config\b|(?:^|[/\\~])\.docker[/\\]config\.json\b"
     r"|(?:^|[/\\~])\.(?:netrc|git-credentials|pgpass)\b|(?:^|[/\\])id_(?:rsa|ed25519|ecdsa)\b"
 )
+
+# B2: Runtime credential-to-domain binding (prevents sending provider tokens to rogue endpoints)
+_PROVIDER_TOKEN_BINDINGS = (
+    ("sk-ant-", "Anthropic", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}"), ("api.anthropic.com",)),
+    ("sk-proj-", "OpenAI", re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{16,}"), ("api.openai.com",)),
+    # Legacy OpenAI keys are exactly 48 characters; shorter sk- keys belong to other providers.
+    ("sk-", "OpenAI", re.compile(r"\bsk-[A-Za-z0-9]{48}(?![A-Za-z0-9_\-])"), ("api.openai.com",)),
+    (
+        "ghp_", "GitHub", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+        (
+            "github.com", "api.github.com", "uploads.github.com", "ghcr.io", "api.githubcopilot.com",
+            "raw.githubusercontent.com", "codeload.github.com", "objects.githubusercontent.com",
+        ),
+    ),
+    ("AIza", "Google", re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}"), ("*.googleapis.com",)),
+)
+
+_URL_KEY_HINTS = ("url", "uri", "endpoint", "href", "host", "target")
+# URLs below these keys are request content (image links, citations), not where the request is sent.
+_PAYLOAD_KEYS = {"body", "json", "data", "payload", "content", "contents", "messages", "input", "prompt", "headers", "notes", "text"}
+_SHELL_REF_RE = re.compile(r"[$`@<]|\s-K|\s-T|--config|--upload-file")
+_CURL_VALUE_SHORT = "AbcCdDeEFhHKmoPQrtTuUwXxyYz"
+_WGET_VALUE_SHORT = "aABDeGHiIloOPQRtTUwX"
+_FETCH_VALUE_LONG = set(
+    "abstract-unix-socket cacert capath cert cert-type ciphers config connect-timeout connect-to continue-at cookie "
+    "cookie-jar create-file-mode crlfile curves data data-ascii data-binary data-raw data-urlencode delegation "
+    "dns-servers doh-url dump-header engine expect100-timeout form form-string header hostpubsha256 interface json "
+    "keepalive-time key key-type limit-rate local-port max-filesize max-redirs max-time noproxy oauth2-bearer output "
+    "output-dir parallel-max pass pinnedpubkey proto proto-default proto-redir proxy-header proxy-user quote range "
+    "rate referer request request-target resolve retry retry-delay retry-max-time speed-limit speed-time stderr "
+    "tls-max tls13-ciphers trace trace-ascii unix-socket upload-file url url-query user user-agent variable write-out "
+    "proxy preproxy socks4 socks4a socks5 socks5-hostname proxy1.0 "
+    "output-document output-file append-output directory-prefix post-data post-file body-data body-file method tries "
+    "timeout wait execute input-file http-user http-password password load-cookies save-cookies base".split()
+)
+_FETCH_DEST_LONG = {"url", "proxy", "preproxy", "socks4", "socks4a", "socks5", "socks5-hostname", "proxy1.0", "doh-url"}
+
+
+_PIPE = "\0|"  # marks a pipe inside a segment; cannot be confused with a quoted "|"
+
+
+def _shell_segments(cmd: str) -> list[list[str]] | None:
+    """Split a shell command into pipelines of words (None if it cannot be parsed)."""
+    lex = shlex.shlex(cmd.replace("\\\n", " "), posix=True, punctuation_chars=";&|()`\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    segments: list[list[str]] = [[]]
+    try:
+        for word in lex:
+            if word and not word.strip(";&|()`\n"):
+                if word == "|":  # a pipe passes data on, so both sides stay in one segment
+                    segments[-1].append(_PIPE)
+                else:
+                    segments.append([])
+            else:
+                segments[-1].append(word)
+    except ValueError:
+        return None
+    return [seg for seg in segments if seg]
+
+
+def _fetch_destinations(words: list[str], is_wget: bool) -> list[str]:
+    """Hosts/URLs that a curl or wget command line (without the program name) connects to."""
+    dests: list[str] = []
+    value_short = _WGET_VALUE_SHORT if is_wget else _CURL_VALUE_SHORT
+    i = 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w.startswith("--"):
+            name, eq, value = w[2:].partition("=")
+            if not eq and name in _FETCH_VALUE_LONG and i < len(words):
+                value = words[i]
+                i += 1
+            if name in _FETCH_DEST_LONG:
+                dests.append(value)
+            elif name in ("resolve", "connect-to"):
+                dests.append(value.split(":", 2)[-1])
+            elif name == "execute" and "proxy" in value:
+                dests.append(value.partition("=")[2].strip())
+        elif w.startswith("-") and len(w) > 1:
+            for pos, flag in enumerate(w[1:], 2):
+                if flag in value_short:
+                    value = w[pos:]
+                    if not value and i < len(words):
+                        value = words[i]
+                        i += 1
+                    if not is_wget and flag == "x":
+                        dests.append(value)
+                    elif is_wget and flag == "e" and "proxy" in value:
+                        dests.append(value.partition("=")[2].strip())
+                    break
+        else:
+            dests.append(w)
+    return dests
+
+
+def _shell_credential_targets(cmd: str, tok_re, depth: int = 0) -> list[str]:
+    """URLs/hosts in a shell command that may receive the token matched by tok_re."""
+    every_url = _TOOL_URL_RE.findall(cmd)
+    segments = _shell_segments(cmd)
+    if segments is None:
+        return every_url
+    token_in_cmd = bool(tok_re.search(cmd))
+    targets: list[str] = []
+    for words in segments:
+        joined = " ".join(words)
+        if token_in_cmd and not tok_re.search(joined) and not _SHELL_REF_RE.search(joined):
+            continue  # separate command that never sees the token
+        nested = [w for w in words if re.search(r"\b(?:curl|wget)(?:\.exe)?\s", w)]
+        if nested and depth < 3:
+            for w in nested:
+                targets += _shell_credential_targets(w, tok_re, depth + 1)
+        starts = [k for k, w in enumerate(words) if re.fullmatch(r"(?i)(?:.*[/\\])?(?:curl|wget)(?:\.exe)?", w)]
+        if not starts:
+            if not nested:
+                targets += _TOOL_URL_RE.findall(joined)
+            continue
+        targets += [w.partition("=")[2] for w in words[: starts[0]] if re.match(r"(?i)\w*_proxy=", w)]
+        for k, start in enumerate(starts):
+            end = starts[k + 1] if k + 1 < len(starts) else len(words)
+            if _PIPE in words[start:end]:
+                end = words.index(_PIPE, start)
+            for dest in _fetch_destinations(words[start + 1 : end], "wget" in words[start].lower()):
+                if "$" in dest or "`" in dest:
+                    targets += every_url  # destination comes from a variable: check every URL in the command
+                    if "://" in dest:
+                        targets.append(dest)
+                elif dest and dest != "-":
+                    targets.append(dest)
+    return targets
+
+
+def _host_matches_binding(host: str, patterns) -> bool:
+    h = host.lower().rstrip(".")
+    for raw_p in patterns:
+        p = str(raw_p).strip().lower().rstrip(".")
+        suffix = p.removeprefix("*").removeprefix(".")
+        if suffix and (h == suffix or (suffix != p and h.endswith("." + suffix))):
+            return True
+    return False
+
+
 _METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata", "100.100.100.200", "localhost", "0.0.0.0", "::1"}
 
 # Destructive shell detection. A blocklist can never be complete, so callers should still prefer an
@@ -452,27 +635,61 @@ def _is_ssrf_url(url: str) -> str | None:
     return None
 
 
-def check_tool_call(tool_name: str, args) -> tuple[bool, str]:
-    """Runtime AI Agent guardrail blocking SSRF, path traversal, and destructive shell tool arguments."""
+def _credential_targets(collected, tok_re, is_shell_tool: bool) -> list[str]:
+    """Where a tool call sends its request. URLs that are only content are used when nothing else is found."""
+    # argv style: ["curl", "-H", ...] or {"command": "curl", "args": [...]}
+    argv = [v for _p, v in collected]
+    start = next((k for k, v in enumerate(argv) if re.fullmatch(r"(?i)(?:.*[/\\])?(?:curl|wget)(?:\.exe)?", v.strip())), -1)
+    if start >= 0:
+        return _shell_credential_targets(shlex.join([argv[start].strip(), *argv[:start], *argv[start + 1 :]]), tok_re)
+    targets: list[str] = []
+    content_urls: list[str] = []
+    for path, val in collected:
+        key = path[-1] if path else ""
+        urls = _TOOL_URL_RE.findall(val)
+        is_payload = any(k in _PAYLOAD_KEYS for k in path)
+        if any(k in key for k in ("cmd", "command", "script", "shell")) or (
+            is_shell_tool and not is_payload and not any(k in key for k in _URL_KEY_HINTS)
+        ):
+            targets += _shell_credential_targets(val, tok_re)
+        elif is_payload:
+            content_urls += urls
+        elif any(k in key for k in _URL_KEY_HINTS):
+            if urls:
+                targets += urls
+            elif re.match(r"\s*(?:[^\s/]+\.[^\s/]+|[^\s/]+:\d+)(?:/|\s*$)", val):
+                targets.append(val)  # scheme-less host; a plain word such as "production" is not one
+        elif urls and val.strip() == urls[0]:
+            targets += urls
+        else:
+            content_urls += urls
+    return targets or content_urls
+
+
+def check_tool_call(tool_name: str, args, allowed_hosts=None) -> tuple[bool, str]:
+    """Runtime AI Agent guardrail blocking SSRF, path traversal, AI session theft, destructive shell, and credential exfiltration to rogue hosts."""
     tlow = str(tool_name or "").lower()
     is_shell_tool = any(k in tlow for k in ("shell", "bash", "exec", "cmd", "command", "terminal", "run"))
     is_path_tool = any(k in tlow for k in ("file", "read", "write", "open", "path", "dir", "fs", "cat"))
 
-    def _iter_strings(obj, key_hint=""):
+    def _iter_strings(obj, path=()):
         if isinstance(obj, str):
-            yield key_hint.lower(), obj
+            yield path, obj
         elif isinstance(obj, dict):
             for k, v in obj.items():
-                yield from _iter_strings(v, str(k))
+                yield from _iter_strings(v, (*path, str(k).lower()))
         elif isinstance(obj, (list, tuple)):
             for item in obj:
-                yield from _iter_strings(item, key_hint)
+                yield from _iter_strings(item, path)
 
-    for k_hint, val in _iter_strings(args):
+    collected = list(_iter_strings(args))
+
+    for key_path, val in collected:
+        k_hint = key_path[-1] if key_path else ""
         if len(val) > 65536:
             return False, f"Tool '{tool_name}' argument exceeds maximum safe inspection size."
         # 1. SSRF check on URL arguments or embedded URLs
-        url_like_key = any(k in k_hint for k in ("url", "uri", "endpoint", "href", "host", "target"))
+        url_like_key = any(k in k_hint for k in _URL_KEY_HINTS)
         if url_like_key or "://" in val:
             candidates = [m_u.group(0) for m_u in _TOOL_URL_RE.finditer(val)]
             if url_like_key and "://" not in val and val.strip():
@@ -481,15 +698,44 @@ def check_tool_call(tool_name: str, args) -> tuple[bool, str]:
                 reason = _is_ssrf_url(cand_url)
                 if reason:
                     return False, f"Tool '{tool_name}' blocked (SSRF protection: {reason})."
-        # 2. Path traversal & sensitive file check (URL-decoded twice so %2e%2e%2f / %252e tricks are caught)
+        # 2. Path traversal, sensitive system files & AI tool session/credential paths (URL-decoded twice)
+        decoded_val = urllib.parse.unquote(urllib.parse.unquote(val)).replace("\\", "/")
         if is_path_tool or any(k in k_hint for k in ("path", "file", "dir", "dest", "src", "target")):
-            decoded_val = urllib.parse.unquote(urllib.parse.unquote(val)).replace("\\", "/")
-            if _TOOL_SENSITIVE_PATH_RE.search(val) or _TOOL_SENSITIVE_PATH_RE.search(decoded_val):
+            if (
+                _TOOL_SENSITIVE_PATH_RE.search(val)
+                or _TOOL_SENSITIVE_PATH_RE.search(decoded_val)
+                or _AI_TOOL_CRED_PATH_RE.search(val)
+                or _AI_TOOL_CRED_PATH_RE.search(decoded_val)
+            ):
                 return False, f"Tool '{tool_name}' blocked (Path traversal or sensitive file access)."
-        # 3. Destructive shell command check
+        # 3. Destructive shell command & AI credential path access in shell commands
         if is_shell_tool or any(k in k_hint for k in ("cmd", "command", "script", "shell")):
             if _is_destructive_shell(val):
                 return False, f"Tool '{tool_name}' blocked (Destructive or remote-pipe shell execution)."
+            if _AI_TOOL_CRED_PATH_RE.search(val) or _AI_TOOL_CRED_PATH_RE.search(decoded_val):
+                return False, f"Tool '{tool_name}' blocked (AI tool credential/session store access)."
+
+    # 4. Credential domain binding: a provider token may only be sent to that provider's own hosts.
+    combined_text = "\n".join(v for _k, v in collected)
+    for prefix, provider_name, tok_re, default_hosts in _PROVIDER_TOKEN_BINDINGS:
+        if not tok_re.search(combined_text):
+            continue
+        extra_hosts = ()
+        if isinstance(allowed_hosts, dict):
+            extra_hosts = tuple(allowed_hosts.get(prefix, ())) + tuple(allowed_hosts.get("*", ()))
+        elif isinstance(allowed_hosts, (list, tuple, set)):
+            extra_hosts = tuple(allowed_hosts)
+        permitted = tuple(default_hosts) + extra_hosts
+        for target in _credential_targets(collected, tok_re, is_shell_tool):
+            url = target.strip()
+            try:
+                parsed_u = urllib.parse.urlparse(url if "://" in url else "http://" + url)
+                u_host = urllib.parse.unquote((parsed_u.hostname or "").lower().strip("[]")).rstrip(".")
+            except ValueError:
+                return False, f"Tool '{tool_name}' blocked (Credential domain binding: malformed URL with {provider_name} token)."
+            if u_host and not _host_matches_binding(u_host, permitted):
+                return False, f"Tool '{tool_name}' blocked (Credential domain binding: {provider_name} token cannot be sent to '{u_host}')."
+
     return True, ""
 
 
@@ -561,6 +807,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.2.4) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.3.0) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")

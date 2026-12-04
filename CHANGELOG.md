@@ -2,7 +2,9 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
-## Unreleased
+## v1.3.0 (2026-12-04) — New Dashboard & AI Agent / Supply-Chain Rules
+
+A redesigned dashboard with live scan activity, plus new static scanner rules and runtime guardrail checks for AI agent workflows, MCP servers, and supply-chain credential exfiltration.
 
 ### Dashboard
 - **New layout:** findings come first in a tabbed workspace, with one main scan button, export menus, a Low card, and an optional light theme.
@@ -11,6 +13,19 @@ All notable changes to **MurusGate** are documented in this file.
 - **Long scans:** the page no longer gives up after 90 seconds, and it picks up a running scan after a reload.
 - **Readability:** fixed low-contrast text in the light theme and in Print / Save PDF.
 - **Oversized requests:** the server reads the rejected body before answering 413, so clients see the error instead of a dropped connection.
+
+### Scanner Behavior Changes
+- **Payment webhook verification (`webhook-unverified-payment`):** now scoped per handler function (Python AST and JS/TS route blocks) instead of file-wide, and checks real `Webhook(` / `new Webhook(` calls, middleware arguments, decorators, and helper functions. A verified webhook handler no longer hides an unverified handler in the same file.
+- **Credit card detection (`pdpa-credit-card` & Guardrails):** adds Luhn-validated Amex (15-digit `34`/`37`) and Discover (16-digit `6011`/`65`/`644-649`) detection. Bare ungrouped numbers require card context words to avoid flagging IMEIs or order IDs; published test cards for Amex/Discover report as `INFO`. Names such as `cardNumber` count as card context; `payment_id` does not. Visa and Mastercard behavior is unchanged.
+- **Invisible Unicode in identifiers (`invisible-unicode-in-code`, MEDIUM):** complements `trojan-source-bidi-unicode` (CRITICAL) by flagging zero-width and directional marks (`U+200B`–`U+200F`, `U+061C`, `U+2060`, mid-file `U+FEFF`) inside code identifiers/keywords only, while skipping file-start BOM, strings, comments, and locale directories.
+
+### New Scanner Rules & Runtime Guardrails
+- **`gha-ai-agent-untrusted-input` (HIGH / MEDIUM):** detects untrusted GitHub Actions triggers (`issues`, `issue_comment`, `discussion`, `pull_request_target`) reaching AI agent actions or CLIs with write or unspecified permissions, using indentation-based job blocks and job-over-workflow `permissions` precedence (quiet on read-only/`permissions: {}`, `author_association` OWNER/MEMBER guards, and default `claude-code-action` setups unless opened via `allowed_non_write_users: "*"`).
+- **`ai-sdk-credential-custom-endpoint` (MEDIUM) & runtime domain binding:** statically flags official provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) paired in the same client call with a literal non-official `base_url`/`baseURL`/`api_base` (quiet on env var URLs, localhost/private hosts, dummy local keys, Azure OpenAI, and Cloudflare AI Gateway). At runtime, `guardrails.check_tool_call(..., allowed_hosts=...)` enforces token-to-host binding for OpenAI, Anthropic, GitHub and Google tokens with exact/dot-suffix host matching. It checks where the request is really sent (URL arguments, `curl`/`wget` hosts with or without `https://`, proxies, `--resolve`), not links that only appear in the request body or notes. If you send an OpenAI-style key to your own gateway, pass its host in `allowed_hosts`.
+- **`mcp-server-unauthenticated-network-transport` (HIGH / MEDIUM):** flags MCP servers (`FastMCP`, `@modelcontextprotocol/sdk`) exposing HTTP/SSE transport on `0.0.0.0`/`::` without authentication (HIGH) or on localhost without auth or Host/Origin DNS-rebinding guards (MEDIUM, e.g. CVE-2025-66416). Quiet on stdio, auth settings/middleware, and `TransportSecuritySettings` / `allowedHosts`.
+- **`ai-comment-prompt-injection` (HIGH):** detects prompt-injection directives aimed at AI reviewers or scanners hidden inside code comments (skips AI instruction files already handled by `ai-agent-poisoned-instructions`). Wording such as "for example" or `noqa` lowers the finding to MEDIUM but never hides it.
+- **`ai-tool-session-exfiltration` (HIGH) & runtime path blocking:** flags code that reads local AI coding tool credential/session paths (`~/.claude.json`, `.claude/.credentials.json`, `.claude/projects/`, `.codex/auth.json`, `.codex/config.toml`, `.gemini/oauth_creds.json`, and Claude/Cursor/ChatGPT desktop session stores) alongside outbound network calls, and blocks those paths in `guardrails.check_tool_call()` while still allowing `.claude/settings.json`, commands, and skills.
+- **`npm-postinstall-or-require-exfiltration` (HIGH):** flags `package.json` install hooks that exfiltrate environment/credential data (without duplicating `supply-chain-npm-install-script`) and top-level JS/TS code (including top-level IIFEs) that sends whole `process.env` or `.npmrc`/`.aws/credentials` over the network (quiet on passing `process.env` to a child process, normal `fetch(..., {headers: {Authorization: process.env.KEY}})` and standard tools like `husky`, `prisma generate`, `node-gyp`).
 
 ## v1.2.4 (2026-12-03) — Second External Review Fixes
 

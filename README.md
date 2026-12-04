@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/murusgate-banner.png" alt="MurusGate — Pre-Launch Security Gate" width="760"></p>
 
-# MurusGate (v1.2.4 — Pre-Launch Security Gate for Code & AI Projects)
+# MurusGate (v1.3.0 — Pre-Launch Security Gate for Code & AI Projects)
 
 **Free Pre-Launch Security Check for Every Developer — Runs Strictly Inside Your Project Folder Before You Deploy Your Website or App**
 
@@ -69,7 +69,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: poejirawat-sys/MurusGate@v1.2.4
+      - uses: poejirawat-sys/MurusGate@v1.3.0
         with:
           target: "."
           fail-on: "HIGH"
@@ -82,7 +82,7 @@ To scan only the files a pull request changes, pass `diff-base` and check out th
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: poejirawat-sys/MurusGate@v1.2.4
+      - uses: poejirawat-sys/MurusGate@v1.3.0
         with:
           diff-base: "origin/${{ github.base_ref }}"
           fail-on: "HIGH"

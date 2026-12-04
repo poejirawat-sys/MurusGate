@@ -840,7 +840,7 @@ tbody tr:hover td { background: rgba(148, 163, 184, 0.05); }
         <img src="/logo.png" alt="MurusGate Logo" width="46" height="46" style="width:46px;height:46px;object-fit:contain;display:block;">
       </div>
       <div class="brand-text">
-        <h1>MurusGate <span class="pro-tag">v1.2</span></h1>
+        <h1>MurusGate <span class="pro-tag">v1.3</span></h1>
         <div class="brand-sub">Pre-Launch Security Gate · Strictly Scoped to Your Project Folder Only</div>
       </div>
     </div>
@@ -1328,7 +1328,9 @@ const MODULES = [
     rules: [
       'os-system', 'eval-exec', 'js-obfuscated-exec', 'js-eval', 'js-new-function', 'js-child-process-exec', 'tls-verify-disabled', 'sql-injection-risk', 'js-xss-sink', 'auth-weak-hash', 'auth-jwt-no-verify', 'upload-no-validation',
       'adb-network', 'subprocess-shell-true', 'unsafe-yaml-load',
-      'ast-obfuscated-exec', 'ast-env-exfiltration', 'ast-dynamic-import', 'ast-unsafe-deserialization'
+      'ast-obfuscated-exec', 'ast-env-exfiltration', 'ast-dynamic-import', 'ast-unsafe-deserialization',
+      'invisible-unicode-in-code', 'ai-sdk-credential-custom-endpoint', 'ai-comment-prompt-injection',
+      'ai-tool-session-exfiltration', 'npm-postinstall-or-require-exfiltration'
     ]
   },
   {
@@ -1337,7 +1339,11 @@ const MODULES = [
     name: 'Environment & Deploy Safety',
     thName: 'Environment Files (.env) & Public Deploy Folder Hygiene',
     desc: 'Verifies .env files are excluded from Git and no databases, private keys, or PII files are exposed inside deploy/ or public/.',
-    rules: ['env-in-git', 'env-not-ignored', 'deploy-sensitive-file', 'config-firestore-open', 'config-debug-true', 'config-docker-privileged', 'config-cors-wildcard-cred', 'auth-cors-wildcard-app']
+    rules: [
+      'env-in-git', 'env-not-ignored', 'deploy-sensitive-file', 'config-firestore-open', 'config-debug-true',
+      'config-docker-privileged', 'config-cors-wildcard-cred', 'auth-cors-wildcard-app',
+      'gha-ai-agent-untrusted-input', 'mcp-server-unauthenticated-network-transport'
+    ]
   },
   {
     num: 5,
