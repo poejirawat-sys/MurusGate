@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MurusGate — Privacy Policy</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111a2e;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --border: #1e293b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      padding: 2rem 1rem;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 2rem 2.25rem;
+    }
+    h1 { margin-top: 0; font-size: 1.85rem; }
+    h2 { margin-top: 1.75rem; font-size: 1.2rem; color: var(--accent); }
+    p, li { color: var(--text); }
+    .meta { color: var(--muted); font-size: 0.92rem; margin-bottom: 1.5rem; }
+    code {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.1rem 0.35rem;
+      font-size: 0.9em;
+    }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>MurusGate Privacy Policy</h1>
+    <p class="meta">Effective date: December 5, 2026 &middot; Applies to MurusGate (CLI, Dashboard, and Microsoft Store Windows app)</p>
+
+    <h2>1. Local-First, Read-Only Scanning</h2>
+    <p>
+      MurusGate scans project folders that you explicitly choose on your own computer.
+      All static code analysis, secret detection, configuration checks, and AI guardrails run
+      <strong>100% locally on your PC</strong>. MurusGate never uploads your source code, project files,
+      or <code>.env</code> contents to any server.
+    </p>
+
+    <h2>2. Limited Network Requests</h2>
+    <p>MurusGate only makes outbound network requests in the following specific cases:</p>
+    <ul>
+      <li>
+        <strong>Dependency vulnerability checks (optional):</strong> When auditing lockfiles or dependency manifests
+        (such as <code>requirements.txt</code>, <code>package-lock.json</code>, <code>pubspec.lock</code>,
+        <code>uv.lock</code>, <code>Cargo.lock</code>, or <code>go.sum</code>), MurusGate sends only the
+        <strong>package names and version numbers</strong> to public vulnerability databases
+        (<code>api.osv.dev</code> and the npm audit endpoint). No source code or private file paths are sent.
+        In CLI mode, this can be disabled completely with <code>--offline</code>.
+      </li>
+      <li>
+        <strong>Telegram notifications (opt-in only):</strong> MurusGate contacts the Telegram Bot API
+        (<code>api.telegram.org</code>) only if you manually configure your own Bot Token and Chat ID and
+        explicitly request a notification or run a scheduled scan.
+      </li>
+    </ul>
+
+    <h2>3. No Accounts, No Tracking, No Analytics</h2>
+    <ul>
+      <li>MurusGate does not require sign-in or user accounts.</li>
+      <li>MurusGate collects no telemetry, crash analytics, usage statistics, or advertising identifiers.</li>
+      <li>
+        The local dashboard uses a single local-only session cookie on <code>127.0.0.1</code>
+        (<code>HttpOnly; SameSite=Strict</code>) solely to protect the local server from cross-site requests.
+      </li>
+    </ul>
+
+    <h2>4. Data Stored on Your Device</h2>
+    <p>
+      Settings and scan outputs (<code>projects.json</code>, <code>scan_history.json</code>,
+      <code>last_report.json</code>, optional <code>.telegram_config.json</code>, and quarantined files in
+      <code>.quarantine/</code>) are stored locally on your PC (under <code>%LOCALAPPDATA%\MurusGate</code>
+      for the Microsoft Store app, or in your local workspace folder for standalone/CLI usage).
+      You can delete this folder at any time to remove all stored data.
+    </p>
+
+    <h2>5. Contact &amp; Source Code</h2>
+    <p>
+      MurusGate is open-source software licensed under the MIT License. You can inspect the complete source code
+      or report privacy questions via the project repository on GitHub.
+    </p>
+  </main>
+</body>
+</html>

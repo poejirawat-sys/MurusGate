@@ -13,6 +13,9 @@ pip_output.json
 dist/
 build/
 *.spec
+*.msix
+*.pfx
+*.cer
 scan_history.json
 *.corrupt-*
 *.tmp

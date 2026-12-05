@@ -1483,17 +1483,30 @@ function canQuarantineFinding(item) {
   return Boolean(base) && !PROTECTED_FILES.has(base);
 }
 
+let isPackagedApp = false;
+
 function renderProjectsDropdown() {
   const sel = document.getElementById('projectSelect');
+  if (!projectsList.length) {
+    sel.innerHTML = '<option value="">No projects yet — click + Add Project</option>';
+    sel.value = '';
+    sel.disabled = true;
+    document.getElementById('projectPathDisplay').textContent = 'Click "+ Add Project" to choose a folder to scan';
+    document.getElementById('removeProjectBtn').disabled = true;
+    document.getElementById('scanBtn').disabled = true;
+    return;
+  }
   sel.innerHTML = projectsList.map((p, idx) =>
     `<option value="${idx}">${escapeHtml(p.name)}</option>`
   ).join('');
-  if (selectedProjectIndex >= projectsList.length) selectedProjectIndex = 0;
+  if (selectedProjectIndex < 0 || selectedProjectIndex >= projectsList.length) selectedProjectIndex = 0;
   sel.value = String(selectedProjectIndex);
+  sel.disabled = scanInFlight;
 
   const active = projectsList[selectedProjectIndex];
   document.getElementById('projectPathDisplay').textContent = active ? active.path : '.';
-  document.getElementById('removeProjectBtn').disabled = (selectedProjectIndex === 0);
+  document.getElementById('removeProjectBtn').disabled = scanInFlight || (!isPackagedApp && selectedProjectIndex === 0);
+  document.getElementById('scanBtn').disabled = scanInFlight;
 }
 
 function classifyGuardrail(name, rawPassed) {
@@ -2112,12 +2125,13 @@ const SCAN_BTN_HTML = document.getElementById('scanBtn').innerHTML;
 
 function setScanUi(busy) {
   scanInFlight = busy;
+  const noProjects = projectsList.length === 0;
   const btn = document.getElementById('scanBtn');
-  btn.disabled = busy;
+  btn.disabled = busy || noProjects;
   btn.innerHTML = busy ? '<div class="spin"></div><span>Scanning...</span>' : SCAN_BTN_HTML;
-  document.getElementById('projectSelect').disabled = busy;
+  document.getElementById('projectSelect').disabled = busy || noProjects;
   document.getElementById('addProjectBtn').disabled = busy;
-  document.getElementById('removeProjectBtn').disabled = busy || selectedProjectIndex === 0;
+  document.getElementById('removeProjectBtn').disabled = busy || noProjects || (!isPackagedApp && selectedProjectIndex === 0);
   if (liveLogUserChoice === null) setLiveLogOpen(busy);
 }
 
@@ -2228,6 +2242,11 @@ function stopProgressPolling() {
 async function runScan() {
   if (scanInFlight) {
     showToast('A scan is already running; please wait.', 'error');
+    return;
+  }
+  if (!projectsList.length) {
+    showToast('Please add a project first using "+ Add Project".', 'error');
+    openProjectModal();
     return;
   }
   setScanUi(true);
@@ -2429,7 +2448,7 @@ async function handleAddProject(e) {
 }
 
 async function handleRemoveProject() {
-  if (selectedProjectIndex === 0) return;
+  if (!projectsList.length || (!isPackagedApp && selectedProjectIndex === 0)) return;
   const removedName = projectsList[selectedProjectIndex]?.name || 'Project';
 
   if (!IS_LOCAL_SERVER) {
@@ -2437,7 +2456,7 @@ async function handleRemoveProject() {
     selectedProjectIndex = 0;
     renderProjectsDropdown();
     showToast(`Removed "${removedName}" (Preview Mode)`, 'success');
-    runScan();
+    if (projectsList.length) runScan();
     return;
   }
 
@@ -2449,11 +2468,11 @@ async function handleRemoveProject() {
     });
     const res = await r.json();
     if (!r.ok) throw new Error(res.error || ('HTTP ' + r.status));
-    projectsList = res.projects || projectsList;
+    projectsList = Array.isArray(res.projects) ? res.projects : projectsList;
     selectedProjectIndex = 0;
     renderProjectsDropdown();
     showToast(`Removed "${removedName}" from project list.`, 'success');
-    runScan();
+    if (projectsList.length) runScan();
   } catch (err) {
     showToast('Failed to remove project: ' + err.message, 'error');
   }
@@ -2751,10 +2770,15 @@ window.addEventListener('DOMContentLoaded', async () => {
       apiFetch('/api/history', { cache: 'no-store' }).then(r => r.json())
     ]);
     scanHistory = Array.isArray(histRes.history) ? histRes.history : [];
-    projectsList = Array.isArray(projRes.projects) && projRes.projects.length
+    isPackagedApp = Boolean(projRes.packaged);
+    if (isPackagedApp) {
+      document.getElementById('supportBtn')?.remove();
+      document.getElementById('supportModal')?.remove();
+    }
+    projectsList = Array.isArray(projRes.projects)
       ? projRes.projects
-      : [{ name: 'Main Project', path: '.' }];
-    selectedProjectIndex = Number(statusRes?.project?.index) || 0;
+      : (isPackagedApp ? [] : [{ name: 'Main Project', path: '.' }]);
+    selectedProjectIndex = projectsList.length ? (Number(statusRes?.project?.index) || 0) : 0;
     quarantineItems = Array.isArray(qRes.items) ? qRes.items : [];
     renderProjectsDropdown();
     renderQuarantineTable();

@@ -807,6 +807,6 @@ def run_self_tests() -> dict[str, bool]:
 
 
 if __name__ == "__main__":
-    print("--- MurusGate Global Guardrails Suite (v1.3.0) ---")
+    print("--- MurusGate Global Guardrails Suite (v1.3.1) ---")
     for name, ok in run_self_tests().items():
         print(f"[{name}] pass={ok} | result={'Allowed' if ok else 'Blocked/Redacted'}")

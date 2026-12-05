@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 SKIP_DIRS = {
     ".git",
@@ -1014,9 +1014,35 @@ def security_score(findings: list[dict]) -> int:
     return max(0, min(100, 100 - deduction))
 
 
+def is_msix_packaged() -> bool:
+    """Return True when running inside a Windows MSIX/AppX package (read-only WindowsApps install dir)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        length = ctypes.c_uint32(0)
+        rc = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)
+        # APPMODEL_ERROR_NO_PACKAGE (15700) means unpackaged; ERROR_INSUFFICIENT_BUFFER (122) or 0 means packaged.
+        return rc in (0, 122)
+    except Exception:
+        return False
+
+
 def user_data_dir(code_dir: Path) -> Path:
-    """Folder for projects.json, .env and reports used by dashboard_server.py and daily_scan.py: next to the
-    code for a source checkout or frozen exe, or AISEC_HOME (default ~/.murusgate) for a pip install."""
+    """Folder for projects.json, .env and reports used by dashboard_server.py and daily_scan.py:
+    - MSIX packaged Windows app: AISEC_HOME if set, else %LOCALAPPDATA%\\MurusGate (install dir is read-only).
+    - pip install (site-packages/dist-packages): AISEC_HOME (default ~/.murusgate).
+    - Source checkout or standalone unpackaged exe: next to the code/exe."""
+    if is_msix_packaged():
+        env_home = os.environ.get("AISEC_HOME")
+        if env_home:
+            data_dir = Path(env_home)
+        else:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            base_local = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+            data_dir = base_local / "MurusGate"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return data_dir
     norm = str(code_dir).replace("\\", "/").lower()
     if "site-packages" in norm or "dist-packages" in norm:
         data_dir = Path(os.environ.get("AISEC_HOME", Path.home() / ".murusgate"))
@@ -1034,6 +1060,9 @@ def _load_custom_rules(root_path: Path, rejected: list | None = None) -> list[di
     rules = []
     tool_dir = Path(sys.executable).parent.resolve() if getattr(sys, "frozen", False) else Path(__file__).parent.resolve()
     search_dirs = [tool_dir]
+    data_dir = user_data_dir(tool_dir).resolve()
+    if data_dir != tool_dir:
+        search_dirs.append(data_dir)
     if os.environ.get("AISEC_ALLOW_PROJECT_RULES") == "1" and root_path != tool_dir:
         search_dirs.append(root_path)
     seen = set()

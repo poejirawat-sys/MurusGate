@@ -1143,6 +1143,7 @@ def run_suite() -> int:
     run_dashboard_ui_regressions(check)
     run_v130_rules_and_guardrails(check)
     run_v130_review_regressions(check)
+    run_msix_packaged_tests(check)
 
     print(f"\nSniper Suite Result: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
@@ -2451,6 +2452,143 @@ def run_v130_review_regressions(check) -> None:
     for chunk in ("=/[", "`${", "{(", "'", "/*", "</", "a)=>{", "(function(){"):
         ai_sec_scan._js_function_spans(ai_sec_scan._mask_code(chunk * (60000 // len(chunk)), ".js"))
     check("V130-PERF code masker is linear on hostile input (< 4s for 8 x 60 KB)", time.monotonic() - t0 < 4, f"{time.monotonic() - t0:.1f}s")
+
+
+def run_msix_packaged_tests(check) -> None:
+    """Tests for Windows MSIX packaged mode (read-only install dir, writable user data dir, empty project list)."""
+    import http.client
+    import os
+    import threading
+    import xml.etree.ElementTree as ET
+    import daily_scan
+    import dashboard_server
+
+    check("MSIX unpackaged test run reports is_msix_packaged() == False", ai_sec_scan.is_msix_packaged() is False)
+
+    orig_is_pkg = ai_sec_scan.is_msix_packaged
+    orig_local = os.environ.get("LOCALAPPDATA")
+    orig_home = os.environ.get("AISEC_HOME")
+    orig_ds_proj = dashboard_server.PROJECTS_FILE
+    orig_ds_base = dashboard_server.BASE
+    orig_daily_proj = daily_scan.PROJECTS_FILE
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_app_dir = td_path / "WindowsApps" / "MurusGate"
+            fake_app_dir.mkdir(parents=True, exist_ok=True)
+            fake_local = td_path / "LocalAppData"
+            fake_local.mkdir(parents=True, exist_ok=True)
+            sample_proj = td_path / "sample_proj"
+            sample_proj.mkdir(parents=True, exist_ok=True)
+            (sample_proj / "ok.py").write_text("x = 1\n", encoding="utf-8")
+
+            # Unpackaged checkout keeps code_dir
+            os.environ.pop("AISEC_HOME", None)
+            check("MSIX unpackaged user_data_dir keeps source/exe folder",
+                  ai_sec_scan.user_data_dir(fake_app_dir) == fake_app_dir)
+
+            # Packaged mode routes user_data_dir to %LOCALAPPDATA%\MurusGate
+            ai_sec_scan.is_msix_packaged = lambda: True
+            os.environ["LOCALAPPDATA"] = str(fake_local)
+            pkg_data = ai_sec_scan.user_data_dir(fake_app_dir)
+            check("MSIX packaged user_data_dir uses LOCALAPPDATA/MurusGate",
+                  pkg_data == fake_local / "MurusGate" and pkg_data.is_dir(), str(pkg_data))
+
+            # Packaged mode respects explicit AISEC_HOME override
+            custom_home = td_path / "custom_home"
+            os.environ["AISEC_HOME"] = str(custom_home)
+            check("MSIX packaged user_data_dir honors AISEC_HOME override",
+                  ai_sec_scan.user_data_dir(fake_app_dir) == custom_home and custom_home.is_dir())
+            os.environ.pop("AISEC_HOME", None)
+
+            # dashboard_server and daily_scan start with empty project list in packaged mode
+            dashboard_server.BASE = pkg_data
+            dashboard_server.PROJECTS_FILE = pkg_data / "projects.json"
+            daily_scan.PROJECTS_FILE = pkg_data / "projects.json"
+            check("MSIX packaged dashboard_server.load_projects() starts empty",
+                  dashboard_server.load_projects() == [] and not dashboard_server.PROJECTS_FILE.exists())
+            check("MSIX packaged daily_scan.load_projects() starts empty",
+                  daily_scan.load_projects() == [])
+
+            try:
+                dashboard_server.resolve_project(0)
+                raised_empty = False
+            except ValueError:
+                raised_empty = True
+            check("MSIX packaged resolve_project(0) raises ValueError when empty", raised_empty)
+
+            # HTTP endpoints handle empty list, add, scan error on empty, and removing index 0
+            srv = dashboard_server.ThreadingHTTPServer(("127.0.0.1", 0), dashboard_server.DashboardHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                hdrs = {
+                    "Host": f"127.0.0.1:{port}",
+                    "X-AISec-Token": dashboard_server.API_TOKEN,
+                    "Content-Type": "application/json",
+                }
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/api/projects", headers=hdrs)
+                r1 = c.getresponse()
+                j1 = json.loads(r1.read().decode("utf-8"))
+                check("MSIX GET /api/projects returns empty list and packaged=True",
+                      r1.status == 200 and j1.get("projects") == [] and j1.get("packaged") is True, str(j1))
+
+                c.request("POST", "/api/scan", body=json.dumps({"project": 0}), headers=hdrs)
+                r2 = c.getresponse()
+                r2.read()
+                check("MSIX POST /api/scan with empty projects returns 400 cleanly", r2.status == 400, f"status={r2.status}")
+
+                c.request("POST", "/api/projects", body=json.dumps({"name": "Sample", "path": str(sample_proj)}), headers=hdrs)
+                r3 = c.getresponse()
+                j3 = json.loads(r3.read().decode("utf-8"))
+                check("MSIX POST /api/projects adds first project at index 0",
+                      r3.status == 201 and len(j3.get("projects", [])) == 1 and j3.get("added_index") == 0, str(j3))
+
+                c.request("POST", "/api/projects/remove", body=json.dumps({"index": 0}), headers=hdrs)
+                r4 = c.getresponse()
+                j4 = json.loads(r4.read().decode("utf-8"))
+                check("MSIX POST /api/projects/remove allows removing index 0 in packaged mode",
+                      r4.status == 200 and j4.get("projects") == [], str(j4))
+
+                # Packaged mode hides donation button/modal in served HTML (Policy 10.8)
+                cookie_hdr = f"murusgate_session_{port}={dashboard_server.SESSION_COOKIE}"
+                c.request("GET", "/", headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie_hdr})
+                r5 = c.getresponse()
+                html5 = r5.read().decode("utf-8", errors="replace")
+                check("MSIX GET / hides #supportBtn and #supportModal in packaged mode",
+                      r5.status == 200 and 'id="msix-store-style"' in html5, f"status={r5.status}")
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+    finally:
+        ai_sec_scan.is_msix_packaged = orig_is_pkg
+        dashboard_server.PROJECTS_FILE = orig_ds_proj
+        dashboard_server.BASE = orig_ds_base
+        daily_scan.PROJECTS_FILE = orig_daily_proj
+        if orig_local is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = orig_local
+        if orig_home is None:
+            os.environ.pop("AISEC_HOME", None)
+        else:
+            os.environ["AISEC_HOME"] = orig_home
+
+    # Verify MSIX manifest, assets, and docs/privacy.html
+    repo_root = Path(__file__).resolve().parent
+    manifest_p = repo_root / "msix" / "AppxManifest.xml"
+    check("MSIX manifest exists and parses as valid XML", manifest_p.is_file())
+    if manifest_p.is_file():
+        mtxt = manifest_p.read_text(encoding="utf-8")
+        ET.fromstring(mtxt)
+        check("MSIX manifest declares runFullTrust and internetClient",
+              "runFullTrust" in mtxt and "internetClient" in mtxt)
+        for asset in ("StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png", "Wide310x150Logo.png", "SplashScreen.png"):
+            check(f"MSIX asset exists: msix/assets/{asset}", (repo_root / "msix" / "assets" / asset).is_file())
+    check("MSIX privacy policy exists at docs/privacy.html", (repo_root / "docs" / "privacy.html").is_file())
 
 
 if __name__ == "__main__":

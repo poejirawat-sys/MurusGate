@@ -2,6 +2,15 @@
 
 All notable changes to **MurusGate** are documented in this file.
 
+## v1.3.1 (2026-12-06) — Microsoft Store (MSIX) Support
+
+Adds Windows MSIX packaging support so MurusGate can run cleanly from the read-only `WindowsApps` install folder. Scanner detection rules are unchanged from v1.3.0.
+
+### Packaging & Dashboard
+- **Writable user data folder:** `ai_sec_scan.user_data_dir()` detects packaged Windows MSIX apps (via `GetCurrentPackageFullName`, stdlib `ctypes` only) and stores `projects.json`, reports, scan history, and quarantine under `%LOCALAPPDATA%\MurusGate` (or `AISEC_HOME` when set). Source checkouts, standalone `.exe`, and `pip` installs keep their existing behavior.
+- **Empty initial project list (MSIX):** packaged installs start with an empty project list instead of treating the install folder as the main project; the dashboard guides users to click **+ Add Project** and allows removing the first project as well.
+- **MSIX build tooling & privacy policy:** added `msix/AppxManifest.xml`, `msix/assets/` logos, `build-msix.bat`, and `docs/privacy.html`.
+
 ## v1.3.0 (2026-12-04) — New Dashboard & AI Agent / Supply-Chain Rules
 
 A redesigned dashboard with live scan activity, plus new static scanner rules and runtime guardrail checks for AI agent workflows, MCP servers, and supply-chain credential exfiltration.

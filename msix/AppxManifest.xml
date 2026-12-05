@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <!-- Product Identity copied from Microsoft Partner Center (Store ID: 9PLGTWQRD9G5). -->
+  <Identity
+    Name="JirawatKaranyapassakul.MurusGate"
+    Publisher="CN=94478D4B-9A34-4229-9371-12C97BD152B8"
+    Version="1.3.1.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>MurusGate</DisplayName>
+    <PublisherDisplayName>Jirawat Karanyapassakul</PublisherDisplayName>
+    <Logo>assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="MurusGateApp"
+      Executable="MurusGate.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="MurusGate"
+        Description="Local-first, read-only pre-launch security scanner and AI guardrails dashboard."
+        BackgroundColor="#0b1120"
+        Square150x150Logo="assets\Square150x150Logo.png"
+        Square44x44Logo="assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png" />
+        <uap:SplashScreen Image="assets\SplashScreen.png" BackgroundColor="#0b1120" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

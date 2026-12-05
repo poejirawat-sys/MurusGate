@@ -120,7 +120,7 @@ quarantine_lock = threading.Lock()
 history_lock = threading.Lock()
 
 latest_scan_result = {
-    "project": {"name": f"{BASE.name} (Main Project)", "path": str(BASE), "index": 0},
+    "project": {} if ai_sec_scan.is_msix_packaged() else {"name": f"{BASE.name} (Main Project)", "path": str(BASE), "index": 0},
     "findings": [],
     "guardrails": {},
     "timestamp": None,
@@ -209,21 +209,25 @@ def _default_project_root() -> Path:
 
 
 def load_projects():
+    packaged = ai_sec_scan.is_msix_packaged()
     def_root = _default_project_root()
-    default = [{"name": f"{def_root.name} (Main Project)", "path": "."}]
+    default = [] if packaged else [{"name": f"{def_root.name} (Main Project)", "path": "."}]
     with projects_lock:
         if not PROJECTS_FILE.exists():
-            _write_json_atomic(PROJECTS_FILE, default)
-            return default
+            if not packaged:
+                _write_json_atomic(PROJECTS_FILE, default)
+            return list(default)
         data = _read_json_file(PROJECTS_FILE, default)
-        if isinstance(data, list) and len(data) > 0:
+        if isinstance(data, list):
             valid = [
                 {"name": str(p.get("name", "Unnamed")), "path": str(p.get("path", "."))}
                 for p in data
                 if isinstance(p, dict) and p.get("path")
             ]
-            return valid or default
-        return default
+            if valid:
+                return valid
+            return [] if packaged else list(default)
+        return list(default)
 
 
 def save_projects(projects):
@@ -233,6 +237,8 @@ def save_projects(projects):
 
 def resolve_project(project_index=0):
     projects = load_projects()
+    if not projects:
+        raise ValueError("No projects configured. Click '+ Add Project' to select a folder to scan.")
     try:
         idx = int(project_index)
     except (TypeError, ValueError):
@@ -694,7 +700,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._json({"error": "forbidden"}, status=403)
 
         if p == "/api/projects":
-            return self._json({"projects": load_projects(), "active": latest_scan_result.get("project", {})})
+            return self._json({
+                "projects": load_projects(),
+                "active": latest_scan_result.get("project", {}),
+                "packaged": ai_sec_scan.is_msix_packaged(),
+            })
 
         if p == "/api/report":
             latest = latest_scan_result
@@ -717,7 +727,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 return self._json({"error": "forbidden"}, status=403)
             logo_candidates = [
-                Path(getattr(sys, "_MEIPASS", BASE)) / "docs" / "logo.png",
+                Path(getattr(sys, "_MEIPASS", RESOURCE_DIR)) / "docs" / "logo.png",
+                RESOURCE_DIR / "docs" / "logo.png",
                 BASE / "docs" / "logo.png",
             ]
             logo_file = next((c for c in logo_candidates if c.exists()), None)
@@ -737,7 +748,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 return self._json({"error": "forbidden"}, status=403)
             qr_candidates = [
-                Path(getattr(sys, "_MEIPASS", BASE)) / "docs" / "promptpay-qr.jpg",
+                Path(getattr(sys, "_MEIPASS", RESOURCE_DIR)) / "docs" / "promptpay-qr.jpg",
+                RESOURCE_DIR / "docs" / "promptpay-qr.jpg",
                 BASE / "docs" / "promptpay-qr.jpg",
             ]
             qr_file = next((c for c in qr_candidates if c.exists()), None)
@@ -761,7 +773,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 return self._json({"error": "forbidden"}, status=403)
             ico_candidates = [
-                Path(getattr(sys, "_MEIPASS", BASE)) / "app_icon.ico",
+                Path(getattr(sys, "_MEIPASS", RESOURCE_DIR)) / "app_icon.ico",
+                RESOURCE_DIR / "app_icon.ico",
                 BASE / "app_icon.ico",
             ]
             ico_file = next((c for c in ico_candidates if c.exists()), None)
@@ -790,6 +803,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._json(run_full_scan(proj_idx))
             except ScanBusy as e:
                 return self._json({"error": str(e)}, status=409)
+            except ValueError as e:
+                return self._json({"error": str(e)}, status=400)
 
         if p == "/api/status":
             return self._json(latest_scan_result)
@@ -825,9 +840,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not HTML_FILE.exists():
                 self.send_error(404, "dashboard.html not found")
                 return
+            extra_head = f'<meta name="aisec-token" content="{API_TOKEN}">\n'
+            if ai_sec_scan.is_msix_packaged():
+                extra_head += '<style id="msix-store-style">#supportBtn,#supportModal{display:none!important;}</style>\n'
             body = HTML_FILE.read_bytes().replace(
                 b"</head>",
-                f'<meta name="aisec-token" content="{API_TOKEN}">\n</head>'.encode("utf-8"),
+                (extra_head + "</head>").encode("utf-8"),
                 1,
             )
             self.send_response(200)
@@ -855,6 +873,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._json(run_full_scan(data.get("project", 0)))
             except ScanBusy as e:
                 return self._json({"error": str(e)}, status=409)
+            except ValueError as e:
+                return self._json({"error": str(e)}, status=400)
 
         if p == "/api/guardrails/test":
             try:
@@ -920,7 +940,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 data = self._read_json_body()
                 idx = int(data.get("index", -1))
                 projects = load_projects()
-                if idx <= 0 or idx >= len(projects):
+                min_idx = 0 if ai_sec_scan.is_msix_packaged() else 1
+                if idx < min_idx or idx >= len(projects):
                     return self._json({"error": "Cannot remove the main project or an invalid index."}, status=400)
                 projects.pop(idx)
                 save_projects(projects)

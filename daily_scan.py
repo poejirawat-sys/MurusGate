@@ -46,16 +46,20 @@ TELEGRAM_CHAT_ID = (_TG_ENV.get("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_
 
 
 def load_projects():
-    default = [{"name": BASE.name, "path": "."}]
+    packaged = ai_sec_scan.is_msix_packaged()
+    default = [] if packaged else [{"name": BASE.name, "path": "."}]
     if not PROJECTS_FILE.exists():
-        return default
+        return list(default)
     try:
         data = json.loads(PROJECTS_FILE.read_text(encoding="utf-8-sig"))
-        if isinstance(data, list) and data:
-            return [p for p in data if isinstance(p, dict) and p.get("path")] or default
+        if isinstance(data, list):
+            valid = [p for p in data if isinstance(p, dict) and p.get("path")]
+            if valid:
+                return valid
+            return [] if packaged else list(default)
     except Exception as e:
         print(f"[warn] Could not read projects.json: {e}")
-    return default
+    return list(default)
 
 
 TELEGRAM_MAX_CHARS = 4000  # Telegram rejects messages over 4096 characters; keep a margin
@@ -128,6 +132,9 @@ def scan_project(proj):
 
 def main():
     projects = load_projects()
+    if not projects:
+        print("[info] No projects configured in projects.json; add a project in the Dashboard first.")
+        return
     print(f"[{datetime.now():%H:%M:%S}] Starting scheduled scan ({len(projects)} project(s))...")
 
     alert_lines = []
